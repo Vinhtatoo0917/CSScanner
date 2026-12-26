@@ -215,6 +215,21 @@ export default function App() {
     setShowInstallModal(true)
   }
 
+  const handleHardReload = async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys()
+        await Promise.all(keys.map((k) => caches.delete(k)))
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations()
+        await Promise.all(regs.map((r) => r.update().catch(() => {})))
+      }
+    } finally {
+      window.location.reload()
+    }
+  }
+
   const handleStartNewScan = (category: DocumentCategory) => {
     const created = createSession(category)
     setView({ mode: 'camera', sessionId: created.id })
@@ -519,6 +534,7 @@ export default function App() {
           openCvStatus={openCvStatus}
           showInstallBtn={!isStandalone}
           onTriggerInstall={handleTriggerInstall}
+          onHardReload={() => void handleHardReload()}
           onStartNewScan={handleStartNewScan}
           onPickFilesNewSession={handlePickFilesNewSession}
           onOpenSession={(sessionId) => setView({ mode: 'session', sessionId })}

@@ -1266,6 +1266,12 @@ button {
   gap: 6px;
 }
 
+.header-right-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Install App Button & Bottom Sheet */
 .install-pill-btn {
   display: inline-flex;

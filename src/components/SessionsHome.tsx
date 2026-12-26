@@ -6,6 +6,7 @@ import {
   FolderOpen,
   ImagePlus,
   Pencil,
+  RefreshCw,
   ScanLine,
   Smartphone,
   Trash2,
@@ -25,6 +26,7 @@ interface SessionsHomeProps {
   openCvStatus: OpenCvStatus
   showInstallBtn: boolean
   onTriggerInstall: () => void
+  onHardReload: () => void
   onStartNewScan: (category: DocumentCategory) => void
   onPickFilesNewSession: (files: FileList, category: DocumentCategory) => void
   onOpenSession: (sessionId: string) => void
@@ -53,6 +55,7 @@ export function SessionsHome({
   openCvStatus,
   showInstallBtn,
   onTriggerInstall,
+  onHardReload,
   onStartNewScan,
   onPickFilesNewSession,
   onOpenSession,
@@ -115,17 +118,28 @@ export function SessionsHome({
             </div>
           </div>
 
-          {showInstallBtn && (
+          <div className="header-right-actions">
             <button
               type="button"
-              className="install-pill-btn"
-              onClick={onTriggerInstall}
-              title="Đưa ứng dụng ra màn hình chính"
+              className="icon-btn ghost"
+              onClick={onHardReload}
+              title="Tải lại trang & cập nhật bản mới"
+              aria-label="Tải lại trang"
             >
-              <Smartphone size={15} />
-              <span>Cài app</span>
+              <RefreshCw size={18} />
             </button>
-          )}
+            {showInstallBtn && (
+              <button
+                type="button"
+                className="install-pill-btn"
+                onClick={onTriggerInstall}
+                title="Đưa ứng dụng ra màn hình chính"
+              >
+                <Smartphone size={15} />
+                <span>Cài app</span>
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
