@@ -46,28 +46,38 @@ function maxCornerDelta(a: Quad, b: Quad): number {
   return maxD
 }
 
-function lerpQuad(prev: Quad, next: Quad, alpha: number): Quad {
+function isValidQuadGeometry(q: Quad): boolean {
+  const area =
+    0.5 *
+    Math.abs(
+      q[0].x * q[1].y -
+        q[1].x * q[0].y +
+        q[1].x * q[2].y -
+        q[2].x * q[1].y +
+        q[2].x * q[3].y -
+        q[3].x * q[2].y +
+        q[3].x * q[0].y -
+        q[0].x * q[3].y
+    )
+  if (area < 0.12) return false
+  const topW = Math.hypot(q[1].x - q[0].x, q[1].y - q[0].y)
+  const botW = Math.hypot(q[2].x - q[3].x, q[2].y - q[3].y)
+  const leftH = Math.hypot(q[3].x - q[0].x, q[3].y - q[0].y)
+  const rightH = Math.hypot(q[2].x - q[1].x, q[2].y - q[1].y)
+  return topW > 0.2 && botW > 0.2 && leftH > 0.2 && rightH > 0.2
+}
+
+function cloneQuad(q: Quad): Quad {
   return [
-    {
-      x: prev[0].x + (next[0].x - prev[0].x) * alpha,
-      y: prev[0].y + (next[0].y - prev[0].y) * alpha,
-    },
-    {
-      x: prev[1].x + (next[1].x - prev[1].x) * alpha,
-      y: prev[1].y + (next[1].y - prev[1].y) * alpha,
-    },
-    {
-      x: prev[2].x + (next[2].x - prev[2].x) * alpha,
-      y: prev[2].y + (next[2].y - prev[2].y) * alpha,
-    },
-    {
-      x: prev[3].x + (next[3].x - prev[3].x) * alpha,
-      y: prev[3].y + (next[3].y - prev[3].y) * alpha,
-    },
+    { x: q[0].x, y: q[0].y },
+    { x: q[1].x, y: q[1].y },
+    { x: q[2].x, y: q[2].y },
+    { x: q[3].x, y: q[3].y },
   ]
 }
 
 const STEADY_FRAMES_NEEDED = 2
+const MAX_MISSED_FRAMES = 3
 
 export function CameraView({
   onCapture,
@@ -80,8 +90,17 @@ export function CameraView({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const nativeCamInputRef = useRef<HTMLInputElement | null>(null)
   const capturedLockRef = useRef(false)
-  const prevQuadRef = useRef<Quad | null>(null)
+
+  // Direct-DOM 60fps animation refs (zero React re-render jank!)
+  const targetQuadRef = useRef<Quad | null>(null)
+  const displayQuadRef = useRef<Quad | null>(null)
+  const lastAiQuadRef = useRef<Quad | null>(null)
   const steadyRef = useRef(0)
+  const missedRef = useRef(0)
+
+  const maskPolyRef = useRef<SVGPolygonElement | null>(null)
+  const strokePolyRef = useRef<SVGPolygonElement | null>(null)
+  const cornerRefs = useRef<(SVGCircleElement | null)[]>([null, null, null, null])
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
   const [autoCapture, setAutoCapture] = useState(true)
@@ -90,7 +109,7 @@ export function CameraView({
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [shutterFlash, setShutterFlash] = useState(false)
-  const [liveQuad, setLiveQuad] = useState<Quad | null>(null)
+  const [hasLiveQuad, setHasLiveQuad] = useState(false)
   const [steadyProgress, setSteadyProgress] = useState(0)
 
   const handleCapture = useCallback(() => {
@@ -128,14 +147,14 @@ export function CameraView({
       canvas.width,
       canvas.height
     )
-    // Release camera tracks immediately so phone RAM/GPU is free for AI + OpenCV processing
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop())
       streamRef.current = null
     }
     const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
-    // Reuse already-locked AI quad (with tiny 0.5% trim) so App skips a redundant 2nd AI run!
-    const locked = prevQuadRef.current
+
+    // Reuse already-locked smooth AI quad (with tiny 0.5% inward trim) for instant crop
+    const locked = targetQuadRef.current ?? displayQuadRef.current
     let trimmedQuad: Quad | null = null
     if (locked) {
       const cx = (locked[0].x + locked[1].x + locked[2].x + locked[3].x) / 4
@@ -154,9 +173,12 @@ export function CameraView({
   useEffect(() => {
     let cancelled = false
     capturedLockRef.current = false
-    prevQuadRef.current = null
+    targetQuadRef.current = null
+    displayQuadRef.current = null
+    lastAiQuadRef.current = null
     steadyRef.current = 0
-    setLiveQuad(null)
+    missedRef.current = 0
+    setHasLiveQuad(false)
     setSteadyProgress(0)
 
     async function startCamera() {
@@ -230,7 +252,45 @@ export function CameraView({
     }
   }, [facingMode])
 
-  // Live AI DocAligner overlay + Auto-Capture loop
+  // 60fps direct-DOM SVG animation loop for buttery-smooth green quad tracking
+  useEffect(() => {
+    if (!cameraReady) return
+    let rafId = 0
+
+    const animate = () => {
+      const target = targetQuadRef.current
+      if (target) {
+        let cur = displayQuadRef.current
+        if (!cur) {
+          cur = cloneQuad(target)
+          displayQuadRef.current = cur
+        } else {
+          const alpha = 0.28
+          for (let i = 0; i < 4; i++) {
+            cur[i].x += (target[i].x - cur[i].x) * alpha
+            cur[i].y += (target[i].y - cur[i].y) * alpha
+          }
+        }
+
+        const pts = `${(cur[0].x * 100).toFixed(2)},${(cur[0].y * 100).toFixed(2)} ${(cur[1].x * 100).toFixed(2)},${(cur[1].y * 100).toFixed(2)} ${(cur[2].x * 100).toFixed(2)},${(cur[2].y * 100).toFixed(2)} ${(cur[3].x * 100).toFixed(2)},${(cur[3].y * 100).toFixed(2)}`
+        maskPolyRef.current?.setAttribute('points', pts)
+        strokePolyRef.current?.setAttribute('points', pts)
+        for (let i = 0; i < 4; i++) {
+          const c = cornerRefs.current[i]
+          if (c) {
+            c.setAttribute('cx', (cur[i].x * 100).toFixed(2))
+            c.setAttribute('cy', (cur[i].y * 100).toFixed(2))
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(animate)
+    }
+
+    rafId = window.requestAnimationFrame(animate)
+    return () => window.cancelAnimationFrame(rafId)
+  }, [cameraReady])
+
+  // Fast AI inference loop with anti-flicker grace window
   useEffect(() => {
     if (!cameraReady) return
 
@@ -250,7 +310,7 @@ export function CameraView({
         isAiReady()
       ) {
         const roi = getVisibleVideoRoi(video)
-        const maxSide = 256
+        const maxSide = 224
         const scale = Math.min(1, maxSide / Math.max(roi.sw, roi.sh))
         const pw = Math.max(64, Math.round(roi.sw * scale))
         const ph = Math.max(64, Math.round(roi.sh * scale))
@@ -262,20 +322,21 @@ export function CameraView({
           pCtx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, pw, ph)
           const res = await detectA4QuadWithAI(probeCanvas, {
             trimInset: 0,
-            minConfidence: 0.3,
+            minConfidence: 0.28,
             skipIfBusy: true,
           })
 
           if (stopped || capturedLockRef.current) return
 
-          if (res) {
-            const prev = prevQuadRef.current
-            const smoothed = prev ? lerpQuad(prev, res.quad, 0.55) : res.quad
-            const delta = prev ? maxCornerDelta(prev, res.quad) : 1
-            prevQuadRef.current = smoothed
-            setLiveQuad(smoothed)
+          if (res && isValidQuadGeometry(res.quad)) {
+            missedRef.current = 0
+            const prevAi = lastAiQuadRef.current
+            const delta = prevAi ? maxCornerDelta(prevAi, res.quad) : 1
+            lastAiQuadRef.current = res.quad
+            targetQuadRef.current = res.quad
+            setHasLiveQuad(true)
 
-            if (autoCapture && delta < 0.032 && res.confidence >= 0.35) {
+            if (autoCapture && delta < 0.032 && res.confidence >= 0.34) {
               steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
               setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
               if (steadyRef.current >= STEADY_FRAMES_NEEDED) {
@@ -287,20 +348,26 @@ export function CameraView({
               setSteadyProgress(0)
             }
           } else {
-            prevQuadRef.current = null
+            // Grace window: don't blink out on a single motion-blurred frame
+            missedRef.current++
             steadyRef.current = 0
-            setLiveQuad(null)
             setSteadyProgress(0)
+            if (missedRef.current >= MAX_MISSED_FRAMES) {
+              targetQuadRef.current = null
+              displayQuadRef.current = null
+              lastAiQuadRef.current = null
+              setHasLiveQuad(false)
+            }
           }
         }
       }
 
       if (!stopped && !capturedLockRef.current) {
-        timerId = window.setTimeout(runLoop, 60)
+        timerId = window.setTimeout(runLoop, 30)
       }
     }
 
-    let timerId = window.setTimeout(runLoop, 80)
+    let timerId = window.setTimeout(runLoop, 50)
     return () => {
       stopped = true
       window.clearTimeout(timerId)
@@ -320,10 +387,6 @@ export function CameraView({
       setTorchSupported(false)
     }
   }
-
-  const polygonPoints = liveQuad
-    ? liveQuad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')
-    : ''
 
   return (
     <div className="camera-screen">
@@ -413,47 +476,52 @@ export function CameraView({
             />
             {shutterFlash && <div className="shutter-flash" />}
 
-            {liveQuad ? (
-              <svg
-                className="camera-live-crop-svg"
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                <defs>
-                  <mask id="live-ai-crop-mask">
-                    <rect x="0" y="0" width="100" height="100" fill="white" />
-                    <polygon points={polygonPoints} fill="black" />
-                  </mask>
-                </defs>
-                <rect
-                  x="0"
-                  y="0"
-                  width="100"
-                  height="100"
-                  fill="rgba(2, 6, 23, 0.35)"
-                  mask="url(#live-ai-crop-mask)"
+            <svg
+              className="camera-live-crop-svg"
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              style={{ opacity: hasLiveQuad ? 1 : 0, transition: 'opacity 140ms ease' }}
+              aria-hidden="true"
+            >
+              <defs>
+                <mask id="live-ai-crop-mask">
+                  <rect x="0" y="0" width="100" height="100" fill="white" />
+                  <polygon ref={maskPolyRef} points="10,10 90,10 90,90 10,90" fill="black" />
+                </mask>
+              </defs>
+              <rect
+                x="0"
+                y="0"
+                width="100"
+                height="100"
+                fill="rgba(2, 6, 23, 0.34)"
+                mask="url(#live-ai-crop-mask)"
+              />
+              <polygon
+                ref={strokePolyRef}
+                points="10,10 90,10 90,90 10,90"
+                fill="rgba(16, 185, 129, 0.14)"
+                stroke="#10b981"
+                strokeWidth="1.05"
+                vectorEffect="non-scaling-stroke"
+              />
+              {[0, 1, 2, 3].map((idx) => (
+                <circle
+                  key={idx}
+                  ref={(el) => {
+                    cornerRefs.current[idx] = el
+                  }}
+                  cx="50"
+                  cy="50"
+                  r="1.4"
+                  fill="#10b981"
+                  stroke="#ffffff"
+                  strokeWidth="0.45"
                 />
-                <polygon
-                  points={polygonPoints}
-                  fill="rgba(16, 185, 129, 0.14)"
-                  stroke="#10b981"
-                  strokeWidth="1.0"
-                  vectorEffect="non-scaling-stroke"
-                />
-                {liveQuad.map((pt, idx) => (
-                  <circle
-                    key={idx}
-                    cx={pt.x * 100}
-                    cy={pt.y * 100}
-                    r="1.4"
-                    fill="#10b981"
-                    stroke="#ffffff"
-                    strokeWidth="0.45"
-                  />
-                ))}
-              </svg>
-            ) : (
+              ))}
+            </svg>
+
+            {!hasLiveQuad && (
               <div className="camera-a4-guide" aria-hidden="true">
                 <div className="a4-guide-box">
                   <span className="a4-corner tl" />
@@ -465,13 +533,13 @@ export function CameraView({
             )}
 
             <div className="camera-status-bar" aria-live="polite">
-              <div className={`live-status-pill ${liveQuad ? 'detected' : ''}`}>
+              <div className={`live-status-pill ${hasLiveQuad ? 'detected' : ''}`}>
                 <ScanLine size={15} />
                 <span>
-                  {liveQuad
+                  {hasLiveQuad
                     ? autoCapture && steadyProgress > 0
-                      ? 'Giữ chắc tay — Đang tự động chụp...'
-                      : 'AI đã bắt gọn 4 góc A4 — Giữ yên hoặc bấm chụp'
+                      ? 'Giữ yên — Đang tự động chụp...'
+                      : 'Đã bắt 4 góc A4 — Giữ yên hoặc bấm chụp'
                     : 'Đưa trọn 4 góc tờ giấy A4 vào khung'}
                 </span>
               </div>
