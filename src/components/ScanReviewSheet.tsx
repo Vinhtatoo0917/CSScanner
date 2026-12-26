@@ -1,72 +1,52 @@
 import { useState } from 'react'
-import {
-  Camera,
-  Check,
-  Crop,
-  RefreshCcw,
-  RotateCw,
-  Sparkles,
-} from 'lucide-react'
-import type { FilterType, Quad, RotationDegrees } from '../types'
+import { Camera, Check, Crop, RefreshCcw, RotateCw } from 'lucide-react'
+import type { Quad, RotationDegrees } from '../types'
 import { renderProcessedPage } from '../utils/imageProcessor'
 
 interface ScanReviewSheetProps {
   originalUrl: string
   initialProcessedUrl: string
   quad: Quad
-  initialFilter: FilterType
   pageNumber: number
   onRetake: () => void
-  onEditCorners: (current: {
-    quad: Quad
-    filter: FilterType
-    rotation: RotationDegrees
-  }) => void
+  onEditCorners: (current: { quad: Quad; rotation: RotationDegrees }) => void
   onSaveAndContinue: (result: {
     processedUrl: string
     quad: Quad
-    filter: FilterType
     rotation: RotationDegrees
   }) => void
   onSaveAndFinish: (result: {
     processedUrl: string
     quad: Quad
-    filter: FilterType
     rotation: RotationDegrees
   }) => void
 }
-
-const FILTERS: { id: FilterType; label: string }[] = [
-  { id: 'magic', label: 'Magic' },
-  { id: 'bw', label: 'Đen trắng' },
-  { id: 'grayscale', label: 'Xám' },
-  { id: 'original', label: 'Gốc' },
-]
 
 export function ScanReviewSheet({
   originalUrl,
   initialProcessedUrl,
   quad,
-  initialFilter,
   pageNumber,
   onRetake,
   onEditCorners,
   onSaveAndContinue,
   onSaveAndFinish,
 }: ScanReviewSheetProps) {
-  const [filter, setFilter] = useState<FilterType>(initialFilter)
   const [rotation, setRotation] = useState<RotationDegrees>(0)
   const [processedUrl, setProcessedUrl] = useState<string>(initialProcessedUrl)
   const [busy, setBusy] = useState(false)
 
-  const reprocess = async (nextFilter: FilterType, nextRotation: RotationDegrees) => {
+  const handleRotate = async () => {
+    if (busy) return
+    const next = ((rotation + 90) % 360) as RotationDegrees
+    setRotation(next)
     setBusy(true)
     try {
       const rendered = await renderProcessedPage(
         originalUrl,
         quad,
-        nextFilter,
-        nextRotation,
+        'magic',
+        next,
         1600
       )
       setProcessedUrl(rendered)
@@ -75,20 +55,7 @@ export function ScanReviewSheet({
     }
   }
 
-  const handleSelectFilter = (next: FilterType) => {
-    if (next === filter || busy) return
-    setFilter(next)
-    void reprocess(next, rotation)
-  }
-
-  const handleRotate = () => {
-    if (busy) return
-    const next = ((rotation + 90) % 360) as RotationDegrees
-    setRotation(next)
-    void reprocess(filter, next)
-  }
-
-  const payload = { processedUrl, quad, filter, rotation }
+  const payload = { processedUrl, quad, rotation }
 
   return (
     <div className="review-screen" role="dialog" aria-modal="true">
@@ -103,50 +70,9 @@ export function ScanReviewSheet({
           <span>Chụp lại</span>
         </button>
 
-        <div className="review-badge">Trang {pageNumber}</div>
+        <div className="review-badge">Trang {pageNumber} • Magic</div>
 
-        <button
-          type="button"
-          className="tool-chip"
-          onClick={() => onEditCorners({ quad, filter, rotation })}
-          disabled={busy}
-        >
-          <Crop size={15} />
-          <span>Chỉnh góc</span>
-        </button>
-      </header>
-
-      <div className="review-stage">
-        {busy && (
-          <div className="processing-pill">
-            <span className="spinner" />
-            Đang áp dụng...
-          </div>
-        )}
-        <img
-          src={processedUrl}
-          alt={`Xem nhanh trang ${pageNumber}`}
-          className="review-preview-img"
-        />
-      </div>
-
-      <footer className="review-footer">
-        <div className="review-quick-row">
-          <div className="filter-strip" role="radiogroup" aria-label="Chọn nhanh bộ lọc">
-            {FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                className={`filter-pill ${filter === f.id ? 'active' : ''}`}
-                onClick={() => handleSelectFilter(f.id)}
-                disabled={busy}
-              >
-                <Sparkles size={13} />
-                <span>{f.label}</span>
-              </button>
-            ))}
-          </div>
-
+        <div className="review-top-right">
           <button
             type="button"
             className="icon-btn dark"
@@ -157,8 +83,33 @@ export function ScanReviewSheet({
           >
             <RotateCw size={18} />
           </button>
+          <button
+            type="button"
+            className="tool-chip"
+            onClick={() => onEditCorners({ quad, rotation })}
+            disabled={busy}
+          >
+            <Crop size={15} />
+            <span>Góc</span>
+          </button>
         </div>
+      </header>
 
+      <div className="review-stage">
+        {busy && (
+          <div className="processing-pill">
+            <span className="spinner" />
+            Đang xử lý...
+          </div>
+        )}
+        <img
+          src={processedUrl}
+          alt={`Xem nhanh trang ${pageNumber}`}
+          className="review-preview-img"
+        />
+      </div>
+
+      <footer className="review-footer">
         <div className="review-cta-row">
           <button
             type="button"
