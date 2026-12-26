@@ -2,17 +2,18 @@ import type { Point, Quad } from '../types'
 
 export type OpenCvStatus = 'idle' | 'loading' | 'ready' | 'failed'
 
-// Minimal runtime typing for global window.cv loaded from OpenCV.js WASM
 /* eslint-disable @typescript-eslint/no-explicit-any */
 interface CvRuntime {
   Mat: any
   MatVector: any
   Size: any
   Scalar: any
+  CV_8UC1: number
   CV_32FC2: number
   COLOR_RGBA2GRAY: number
   COLOR_GRAY2RGBA: number
   MORPH_CLOSE: number
+  MORPH_OPEN: number
   MORPH_RECT: number
   RETR_EXTERNAL: number
   CHAIN_APPROX_SIMPLE: number
@@ -20,13 +21,11 @@ interface CvRuntime {
   THRESH_OTSU: number
   ADAPTIVE_THRESH_GAUSSIAN_C: number
   INTER_LINEAR: number
-  INTER_AREA: number
   BORDER_REPLICATE: number
   imread: (el: HTMLCanvasElement | HTMLImageElement) => any
   imshow: (el: HTMLCanvasElement, mat: any) => void
-  matFromArray: (rows: number, cols: number, type: number, arr: number[]) => any
+  matFromArray: (rows: number, cols: number, type: number, arr: number[] | Uint8Array) => any
   cvtColor: (src: any, dst: any, code: number) => void
-  resize: (src: any, dst: any, dsize: any, fx: number, fy: number, interp: number) => void
   GaussianBlur: (src: any, dst: any, ksize: any, sigmaX: number) => void
   Canny: (src: any, dst: any, t1: number, t2: number) => void
   getStructuringElement: (shape: number, ksize: any) => any
@@ -47,6 +46,7 @@ interface CvRuntime {
   arcLength: (contour: any, closed: boolean) => number
   approxPolyDP: (contour: any, approx: any, epsilon: number, closed: boolean) => void
   isContourConvex: (contour: any) => boolean
+  boundingRect: (contour: any) => { x: number; y: number; width: number; height: number }
   getPerspectiveTransform: (src: any, dst: any) => any
   warpPerspective: (
     src: any,
@@ -146,10 +146,6 @@ function waitForCvRuntime(timeoutMs = 20000): Promise<boolean> {
   })
 }
 
-/**
- * Loads OpenCV.js WASM in the background (with CDN fallback).
- * Safe to call multiple times; returns true if OpenCV is ready.
- */
 export function initOpenCv(): Promise<boolean> {
   if (isOpenCvReady()) return Promise.resolve(true)
   if (loadPromise) return loadPromise
@@ -177,6 +173,64 @@ export function initOpenCv(): Promise<boolean> {
   return loadPromise
 }
 
+/** Waits briefly for OpenCV if it is currently finishing download */
+export async function waitOpenCvBrief(maxMs = 2500): Promise<boolean> {
+  if (isOpenCvReady()) return true
+  if (status === 'failed') return false
+  const p = initOpenCv()
+  return Promise.race([
+    p,
+    new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), maxMs)),
+  ])
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Geometry helpers: Convex Hull & Max-Area 4-Corner Fitting                 */
+/* -------------------------------------------------------------------------- */
+
+function cross(o: Point, a: Point, b: Point): number {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+function quadArea(pts: Quad): number {
+  return (
+    0.5 *
+    Math.abs(
+      pts[0].x * pts[1].y -
+        pts[1].x * pts[0].y +
+        pts[1].x * pts[2].y -
+        pts[2].x * pts[1].y +
+        pts[2].x * pts[3].y -
+        pts[3].x * pts[2].y +
+        pts[3].x * pts[0].y -
+        pts[0].x * pts[3].y
+    )
+  )
+}
+
+function convexHull(points: Point[]): Point[] {
+  if (points.length <= 3) return points
+  const sorted = [...points].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x))
+  const lower: Point[] = []
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop()
+    }
+    lower.push(p)
+  }
+  const upper: Point[] = []
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i]
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop()
+    }
+    upper.push(p)
+  }
+  lower.pop()
+  upper.pop()
+  return lower.concat(upper)
+}
+
 function orderQuadClockwise(points: Point[]): Quad {
   const cx = points.reduce((s, p) => s + p.x, 0) / 4
   const cy = points.reduce((s, p) => s + p.y, 0) / 4
@@ -184,7 +238,6 @@ function orderQuadClockwise(points: Point[]): Quad {
     (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
   )
 
-  // Rotate so top-left (min x + y) is index 0
   let tlIdx = 0
   let minSum = Infinity
   for (let i = 0; i < 4; i++) {
@@ -203,11 +256,75 @@ function orderQuadClockwise(points: Point[]): Quad {
   ]
 }
 
-function findLargestQuadFromBinary(
+function fitMaxQuadOnHull(hull: Point[]): Quad | null {
+  const n = hull.length
+  if (n < 4) return null
+
+  let idx: [number, number, number, number] = [
+    0,
+    Math.floor(n / 4),
+    Math.floor(n / 2),
+    Math.floor((3 * n) / 4),
+  ]
+
+  const areaOf = (a: number, b: number, c: number, d: number) =>
+    quadArea([hull[a], hull[b], hull[c], hull[d]])
+
+  let improved = true
+  let iter = 0
+  while (improved && iter < 8) {
+    improved = false
+    iter++
+    for (let k = 0; k < 4; k++) {
+      let bestPos = idx[k]
+      let bestArea = areaOf(idx[0], idx[1], idx[2], idx[3])
+      for (let candidate = 0; candidate < n; candidate++) {
+        if (
+          candidate === idx[0] ||
+          candidate === idx[1] ||
+          candidate === idx[2] ||
+          candidate === idx[3]
+        ) {
+          continue
+        }
+        const trial: [number, number, number, number] = [...idx]
+        trial[k] = candidate
+        const a = areaOf(trial[0], trial[1], trial[2], trial[3])
+        if (a > bestArea) {
+          bestArea = a
+          bestPos = candidate
+          improved = true
+        }
+      }
+      idx[k] = bestPos
+    }
+  }
+
+  return orderQuadClockwise(idx.map((i) => hull[i]))
+}
+
+function trimQuadSlightly(q: Quad, inset = 0.012): Quad {
+  const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4
+  const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4
+  return [
+    { x: q[0].x + (cx - q[0].x) * inset, y: q[0].y + (cy - q[0].y) * inset },
+    { x: q[1].x + (cx - q[1].x) * inset, y: q[1].y + (cy - q[1].y) * inset },
+    { x: q[2].x + (cx - q[2].x) * inset, y: q[2].y + (cy - q[2].y) * inset },
+    { x: q[3].x + (cx - q[3].x) * inset, y: q[3].y + (cy - q[3].y) * inset },
+  ]
+}
+
+/**
+ * Extracts the best 4-corner paper quadrilateral from a binary mask or edge map.
+ * Uses BOTH approxPolyDP (exact 4 vertices) AND convex-hull max-quad fitting so
+ * slight shadows, fingers, or curled corners never break A4 detection!
+ */
+function extractBestPaperQuad(
   cv: CvRuntime,
   binaryMat: ReturnType<CvRuntime['imread']>,
   w: number,
-  h: number
+  h: number,
+  requireCenterCoverage: boolean
 ): Quad | null {
   const contours = new cv.MatVector()
   const hierarchy = new cv.Mat()
@@ -222,48 +339,86 @@ function findLargestQuadFromBinary(
       cv.CHAIN_APPROX_SIMPLE
     )
 
-    // Collect contours sorted by area descending
-    const candidates: { idx: number; area: number }[] = []
+    const candidates: { idx: number; area: number; coversCenter: boolean }[] = []
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i)
       const area = cv.contourArea(cnt)
+      const rect = cv.boundingRect(cnt)
       cnt.delete()
-      if (area >= totalArea * 0.14 && area <= totalArea * 0.96) {
-        candidates.push({ idx: i, area })
-      }
+
+      if (area < totalArea * 0.12 || area > totalArea * 0.96) continue
+
+      const coversCenter =
+        rect.x <= w * 0.52 &&
+        rect.x + rect.width >= w * 0.48 &&
+        rect.y <= h * 0.52 &&
+        rect.y + rect.height >= h * 0.48
+
+      if (requireCenterCoverage && !coversCenter) continue
+      candidates.push({ idx: i, area, coversCenter })
     }
 
-    candidates.sort((a, b) => b.area - a.area)
+    // Prefer contours covering the center, then largest area
+    candidates.sort((a, b) => {
+      if (a.coversCenter !== b.coversCenter) return a.coversCenter ? -1 : 1
+      return b.area - a.area
+    })
 
-    for (const c of candidates.slice(0, 6)) {
+    for (const c of candidates.slice(0, 5)) {
       const cnt = contours.get(c.idx)
-      const peri = cv.arcLength(cnt, true)
-
-      for (const epsFactor of [0.02, 0.03, 0.04, 0.05]) {
-        const approx = new cv.Mat()
-        try {
-          cv.approxPolyDP(cnt, approx, epsFactor * peri, true)
-          if (approx.rows === 4 && cv.isContourConvex(approx)) {
-            const pts: Point[] = []
-            for (let j = 0; j < 4; j++) {
-              pts.push({
-                x: Math.max(0, Math.min(1, approx.data32S[j * 2] / w)),
-                y: Math.max(0, Math.min(1, approx.data32S[j * 2 + 1] / h)),
-              })
+      try {
+        // 1) Try exact 4-point polygon approximation first
+        const peri = cv.arcLength(cnt, true)
+        for (const epsFactor of [0.02, 0.03, 0.04]) {
+          const approx = new cv.Mat()
+          try {
+            cv.approxPolyDP(cnt, approx, epsFactor * peri, true)
+            if (approx.rows === 4 && cv.isContourConvex(approx)) {
+              const pts: Point[] = []
+              for (let j = 0; j < 4; j++) {
+                pts.push({
+                  x: Math.max(0, Math.min(1, approx.data32S[j * 2] / w)),
+                  y: Math.max(0, Math.min(1, approx.data32S[j * 2 + 1] / h)),
+                })
+              }
+              const ordered = orderQuadClockwise(pts)
+              const topW = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+              const leftH = Math.hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+              if (topW > 0.22 && leftH > 0.22) {
+                return trimQuadSlightly(ordered, 0.01)
+              }
             }
-            const ordered = orderQuadClockwise(pts)
-            // Reject degenerate narrow slivers
-            const topW = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
-            const leftH = Math.hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
-            if (topW > 0.2 && leftH > 0.2) {
-              return ordered
-            }
+          } finally {
+            approx.delete()
           }
-        } finally {
-          approx.delete()
         }
+
+        // 2) Fallback: Convex Hull + Max-Area 4-Corner Fit (handles curled corners / fingers!)
+        const rawPts: Point[] = []
+        const numPts = cnt.rows
+        const step = Math.max(1, Math.floor(numPts / 200))
+        for (let j = 0; j < numPts; j += step) {
+          rawPts.push({
+            x: Math.max(0, Math.min(1, cnt.data32S[j * 2] / w)),
+            y: Math.max(0, Math.min(1, cnt.data32S[j * 2 + 1] / h)),
+          })
+        }
+
+        const hull = convexHull(rawPts)
+        const fitted = fitMaxQuadOnHull(hull)
+        if (fitted) {
+          const qArea = quadArea(fitted)
+          const fillRatio = (c.area / totalArea) / Math.max(0.001, qArea)
+          const topW = Math.hypot(fitted[1].x - fitted[0].x, fitted[1].y - fitted[0].y)
+          const leftH = Math.hypot(fitted[3].x - fitted[0].x, fitted[3].y - fitted[0].y)
+          // Must fill at least 70% of its fitted quad to confirm it's a rectangular paper sheet
+          if (fillRatio >= 0.7 && qArea >= 0.14 && topW > 0.22 && leftH > 0.22) {
+            return trimQuadSlightly(fitted, 0.012)
+          }
+        }
+      } finally {
+        cnt.delete()
       }
-      cnt.delete()
     }
 
     return null
@@ -274,15 +429,16 @@ function findLargestQuadFromBinary(
 }
 
 /**
- * High-accuracy A4 paper detection powered by OpenCV.js WASM:
- * Pass 1: Morphological closing (erases inner text) -> GaussianBlur -> Canny -> findContours -> approxPolyDP
- * Pass 2: Otsu binary threshold -> Morphological closing -> findContours -> approxPolyDP
+ * Multi-pass OpenCV.js WASM A4 Paper Detector:
+ * Pass 1: Paper-Whiteness channel (0.25*maxRGB + 0.75*minRGB) + Otsu + Morphology -> cleanly separates white A4 paper from wooden, colored, or dark tables!
+ * Pass 2: Grayscale Morphological Close + Canny Edge Detection (handles light/white tables).
+ * Pass 3: Grayscale Otsu fallback.
  */
 export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   if (!isOpenCvReady() || !window.cv) return null
   const cv = window.cv
 
-  const maxSide = 480
+  const maxSide = 440
   const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
   const w = Math.max(64, Math.round(img.naturalWidth * scale))
   const h = Math.max(64, Math.round(img.naturalHeight * scale))
@@ -290,64 +446,77 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   const canvas = document.createElement('canvas')
   canvas.width = w
   canvas.height = h
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) return null
   ctx.drawImage(img, 0, 0, w, h)
 
+  // Compute Paper-Whiteness channel: high for white/neutral paper, low for wood/colored/dark surfaces
+  const imgData = ctx.getImageData(0, 0, w, h).data
+  const whiteness = new Uint8Array(w * h)
+  for (let i = 0, p = 0; i < whiteness.length; i++, p += 4) {
+    const r = imgData[p]
+    const g = imgData[p + 1]
+    const b = imgData[p + 2]
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b
+    whiteness[i] = (maxC * 0.25 + minC * 0.75) | 0
+  }
+
   const src = cv.imread(canvas)
+  const whiteMat = cv.matFromArray(h, w, cv.CV_8UC1, whiteness)
   const gray = new cv.Mat()
   const closed = new cv.Mat()
   const blurred = new cv.Mat()
+  const bin = new cv.Mat()
   const edges = new cv.Mat()
   const dilated = new cv.Mat()
-  const otsu = new cv.Mat()
-  const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(11, 11))
+  const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13))
+  const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7))
   const edgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5))
 
   try {
-    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
+    // Pass 1: Whiteness segmentation (best for white A4 on wooden, dark, or colored desks)
+    cv.morphologyEx(whiteMat, closed, cv.MORPH_CLOSE, closeKernel)
+    cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0)
+    cv.threshold(blurred, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, closeKernel)
+    cv.morphologyEx(bin, bin, cv.MORPH_OPEN, openKernel)
+    const whiteQuad = extractBestPaperQuad(cv, bin, w, h, true)
+    if (whiteQuad) return whiteQuad
 
-    // Morphological closing wipes away interior text so only the A4 paper silhouette remains!
+    // Pass 2: Canny Edge Detection on closed grayscale (handles white paper on light gray/white desks)
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
     cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, closeKernel)
     cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0)
-
-    // Pass 1: Canny edge detection (works even on wood/light tables)
-    cv.Canny(blurred, edges, 35, 110)
+    cv.Canny(blurred, edges, 30, 95)
     cv.dilate(edges, dilated, edgeKernel)
-    const cannyQuad = findLargestQuadFromBinary(cv, dilated, w, h)
+    const cannyQuad = extractBestPaperQuad(cv, dilated, w, h, true)
     if (cannyQuad) return cannyQuad
 
-    // Pass 2: Softer Canny thresholds for low-contrast paper edges
-    cv.Canny(blurred, edges, 20, 65)
+    // Pass 3: Soft Canny without center restriction
+    cv.Canny(blurred, edges, 18, 60)
     cv.dilate(edges, dilated, edgeKernel)
-    const softQuad = findLargestQuadFromBinary(cv, dilated, w, h)
+    const softQuad = extractBestPaperQuad(cv, dilated, w, h, false)
     if (softQuad) return softQuad
-
-    // Pass 3: Otsu paper mask (great on dark desks)
-    cv.threshold(blurred, otsu, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-    cv.morphologyEx(otsu, otsu, cv.MORPH_CLOSE, closeKernel)
-    const otsuQuad = findLargestQuadFromBinary(cv, otsu, w, h)
-    if (otsuQuad) return otsuQuad
 
     return null
   } catch {
     return null
   } finally {
     src.delete()
+    whiteMat.delete()
     gray.delete()
     closed.delete()
     blurred.delete()
+    bin.delete()
     edges.delete()
     dilated.delete()
-    otsu.delete()
     closeKernel.delete()
+    openKernel.delete()
     edgeKernel.delete()
   }
 }
 
-/**
- * Hardware-speed perspective correction using OpenCV WASM warpPerspective.
- */
 export function warpPerspectiveWithOpenCV(
   img: HTMLImageElement,
   quad: Quad,
@@ -444,9 +613,6 @@ export function warpPerspectiveWithOpenCV(
   }
 }
 
-/**
- * Photocopy-crisp Gaussian adaptive threshold in OpenCV WASM for B&W scans.
- */
 export function applyBwAdaptiveWithOpenCV(
   sourceCanvas: HTMLCanvasElement
 ): HTMLCanvasElement | null {
@@ -460,7 +626,7 @@ export function applyBwAdaptiveWithOpenCV(
 
   try {
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
-    const blockSize = Math.max(15, ((Math.min(sourceCanvas.width, sourceCanvas.height) * 0.025) | 1))
+    const blockSize = Math.max(15, (Math.min(sourceCanvas.width, sourceCanvas.height) * 0.025) | 1)
     cv.adaptiveThreshold(
       gray,
       bw,

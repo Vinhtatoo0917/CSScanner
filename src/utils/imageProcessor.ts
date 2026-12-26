@@ -211,9 +211,14 @@ function detectQuadFromImageData(
   const hist = new Uint32Array(256)
 
   for (let i = 0, p = 0; i < total; i++, p += 4) {
-    const lum = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
-    rawGray[i] = lum
-    hist[lum]++
+    const r = data[p]
+    const g = data[p + 1]
+    const b = data[p + 2]
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b
+    const whiteness = (maxC * 0.25 + minC * 0.75) | 0
+    rawGray[i] = whiteness
+    hist[whiteness]++
   }
 
   // 3x3 box blur to suppress text lines & sensor noise while keeping paper borders sharp

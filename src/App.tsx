@@ -18,6 +18,7 @@ import {
 import {
   initOpenCv,
   subscribeOpenCvStatus,
+  waitOpenCvBrief,
   type OpenCvStatus,
 } from './utils/opencvEngine'
 import {
@@ -94,6 +95,7 @@ export default function App() {
   const handleCameraCapture = async (rawDataUrl: string) => {
     setIsImporting(true)
     try {
+      await waitOpenCvBrief(2500)
       const img = await loadImage(rawDataUrl)
       const { quad, detected } = detectDocumentQuadWithConfidence(img)
       const processedUrl = await renderProcessedPage(
@@ -136,6 +138,7 @@ export default function App() {
 
     setIsImporting(true)
     try {
+      await waitOpenCvBrief(2500)
       // Auto-crop & sharpen all selected images immediately (user can still tap "Sửa" to fine-tune)
       const added: ScannedPage[] = []
       for (const file of files) {
