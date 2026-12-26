@@ -10,6 +10,7 @@ import {
   ScanLine,
   Share2,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
@@ -40,10 +41,10 @@ interface DocumentWorkspaceProps {
 }
 
 const FILTER_LABELS: Record<ScannedPage['filter'], string> = {
-  magic: 'Magic Color',
+  magic: 'Magic',
   bw: 'Đen trắng',
-  grayscale: 'Thang xám',
-  original: 'Ảnh gốc',
+  grayscale: 'Xám',
+  original: 'Gốc',
 }
 
 export function DocumentWorkspace({
@@ -68,7 +69,12 @@ export function DocumentWorkspace({
   onDownloadPdf,
 }: DocumentWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const [lightboxPage, setLightboxPage] = useState<ScannedPage | null>(null)
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
+
+  const lightboxPage =
+    lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < pages.length
+      ? pages[lightboxIndex]
+      : null
 
   return (
     <div className="workspace-shell">
@@ -96,18 +102,78 @@ export function DocumentWorkspace({
                       ? 'AI FastViT'
                       : 'AI LCNet'
                     : aiStatus === 'loading'
-                      ? 'Đang tải AI...'
+                      ? 'Tải AI...'
                       : openCvStatus === 'ready'
                         ? 'OpenCV'
-                        : 'Chế độ nhẹ'}
+                        : 'Nhẹ'}
                 </span>
               </div>
-              <span>Quét tài liệu &amp; Xuất PDF • {__BUILD_TIME__}</span>
+              <span className="brand-sub">Quét tài liệu A4 &amp; Xuất PDF</span>
             </div>
           </div>
 
           {pages.length > 0 && (
-            <div className="header-doc-meta">
+            <button
+              type="button"
+              className="icon-btn ghost danger"
+              onClick={onClearAll}
+              title="Xóa tất cả trang"
+              aria-label="Xóa tất cả trang"
+            >
+              <Trash2 size={19} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="workspace-main">
+        {pages.length === 0 ? (
+          <section className="empty-hero">
+            <div className="hero-visual" aria-hidden="true">
+              <div className="hero-icon-ring">
+                <ScanLine size={38} />
+              </div>
+            </div>
+
+            <h2>Quét tài liệu &amp; xuất PDF nhanh</h2>
+            <p className="hero-desc">
+              AI tự động bắt 4 góc giấy A4, làm nét rõ chữ, giữ chuẩn màu dấu mộc và
+              gửi thẳng PDF sang Zalo, Gmail, Messenger.
+            </p>
+
+            <div className="hero-cta-group">
+              <button type="button" className="btn primary lg" onClick={onOpenCamera}>
+                <Camera size={21} />
+                Mở Camera quét ngay
+              </button>
+              <button
+                type="button"
+                className="btn secondary lg"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <ImagePlus size={20} />
+                Chọn ảnh từ thư viện
+              </button>
+            </div>
+
+            <div className="mobile-highlights">
+              <div className="highlight-pill">
+                <ScanLine size={15} />
+                <span>Tự cắt A4</span>
+              </div>
+              <div className="highlight-pill">
+                <Sparkles size={15} />
+                <span>Rõ chữ &amp; mộc</span>
+              </div>
+              <div className="highlight-pill">
+                <Share2 size={15} />
+                <span>Gửi PDF 1 chạm</span>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <section className="pages-section">
+            <div className="doc-settings-bar">
               <div className="doc-name-field">
                 <FileText size={16} className="doc-name-icon" />
                 <input
@@ -119,90 +185,27 @@ export function DocumentWorkspace({
                 />
                 <span className="pdf-ext">.pdf</span>
               </div>
-              <button
-                type="button"
-                className="icon-btn ghost danger"
-                onClick={onClearAll}
-                title="Xóa tất cả trang"
-                aria-label="Xóa tất cả trang"
-              >
-                <Trash2 size={18} />
-              </button>
-            </div>
-          )}
-        </div>
-      </header>
 
-      <main className="workspace-main">
-        {pages.length === 0 ? (
-          <section className="empty-hero">
-            <div className="hero-badge">
-              <ScanLine size={15} />
-              <span>100% xử lý trên trình duyệt • Bảo mật tuyệt đối</span>
-            </div>
-            <h2>Biến ảnh chụp thành file PDF sắc nét chỉ trong vài giây</h2>
-            <p className="hero-desc">
-              Chụp tài liệu bằng camera điện thoại hoặc chọn ảnh có sẵn, kéo 4 góc để căn
-              thẳng, lọc nền trắng sạch như máy scan rồi gửi thẳng PDF sang Zalo, Gmail,
-              Messenger hoặc tải về máy.
-            </p>
-
-            <div className="hero-cta-group">
-              <button type="button" className="btn primary lg" onClick={onOpenCamera}>
-                <Camera size={20} />
-                Mở Camera quét ngay
-              </button>
-              <button
-                type="button"
-                className="btn secondary lg"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <ImagePlus size={20} />
-                Chọn ảnh từ thiết bị
-              </button>
-            </div>
-
-            <div className="feature-steps">
-              <div className="step-card">
-                <span className="step-num">1</span>
-                <h3>Chụp hoặc tải ảnh</h3>
-                <p>Hỗ trợ camera sau sắc nét hoặc chọn nhiều ảnh tài liệu cùng lúc.</p>
-              </div>
-              <div className="step-card">
-                <span className="step-num">2</span>
-                <h3>Căn 4 góc &amp; làm nét</h3>
-                <p>Tự động căn thẳng phối cảnh, khử bóng mờ với bộ lọc Magic Color &amp; Đen trắng.</p>
-              </div>
-              <div className="step-card">
-                <span className="step-num">3</span>
-                <h3>Xuất &amp; gửi file PDF</h3>
-                <p>Ghép nhiều trang thành 1 file PDF khổ A4 và chia sẻ ngay sang ứng dụng khác.</p>
-              </div>
-            </div>
-          </section>
-        ) : (
-          <section className="pages-section">
-            <div className="pages-section-header">
-              <div className="pages-count">
-                <strong>{pages.length} trang</strong>
-                <span>đã sẵn sàng xuất PDF</span>
-              </div>
-
-              <div className="page-size-toggle" role="group" aria-label="Khổ giấy PDF">
-                <button
-                  type="button"
-                  className={pageSize === 'a4' ? 'active' : ''}
-                  onClick={() => onChangePageSize('a4')}
-                >
-                  Khổ A4
-                </button>
-                <button
-                  type="button"
-                  className={pageSize === 'fit' ? 'active' : ''}
-                  onClick={() => onChangePageSize('fit')}
-                >
-                  Vừa ảnh
-                </button>
+              <div className="doc-settings-row">
+                <span className="pages-count-pill">
+                  <strong>{pages.length}</strong> trang
+                </span>
+                <div className="page-size-toggle" role="group" aria-label="Khổ giấy PDF">
+                  <button
+                    type="button"
+                    className={pageSize === 'a4' ? 'active' : ''}
+                    onClick={() => onChangePageSize('a4')}
+                  >
+                    Khổ A4
+                  </button>
+                  <button
+                    type="button"
+                    className={pageSize === 'fit' ? 'active' : ''}
+                    onClick={() => onChangePageSize('fit')}
+                  >
+                    Vừa ảnh
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -211,18 +214,18 @@ export function DocumentWorkspace({
                 <article key={page.id} className="page-card">
                   <div
                     className="page-thumb-wrap"
-                    onClick={() => setLightboxPage(page)}
+                    onClick={() => setLightboxIndex(index)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
-                        setLightboxPage(page)
+                        setLightboxIndex(index)
                       }
                     }}
                     aria-label={`Xem phóng to trang ${index + 1}`}
                   >
-                    <span className="page-index-badge">Trang {index + 1}</span>
+                    <span className="page-index-badge">{index + 1}</span>
                     <span className="page-filter-badge">
                       {FILTER_LABELS[page.filter]}
                     </span>
@@ -236,7 +239,7 @@ export function DocumentWorkspace({
                   <div className="page-card-actions">
                     <button
                       type="button"
-                      className="card-action-btn"
+                      className="card-action-btn primary-tint"
                       onClick={() => onEditPage(page)}
                       title="Chỉnh 4 góc & bộ lọc"
                     >
@@ -248,36 +251,45 @@ export function DocumentWorkspace({
                       className="card-action-btn"
                       onClick={() => onQuickRotatePage(page.id)}
                       title="Xoay 90 độ"
+                      aria-label="Xoay 90 độ"
                     >
                       <RotateCw size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      className="card-action-btn"
-                      onClick={() => onMovePage(index, -1)}
-                      disabled={index === 0}
-                      title="Chuyển lên trước"
-                    >
-                      <ChevronLeft size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      className="card-action-btn"
-                      onClick={() => onMovePage(index, 1)}
-                      disabled={index === pages.length - 1}
-                      title="Chuyển ra sau"
-                    >
-                      <ChevronRight size={16} />
                     </button>
                     <button
                       type="button"
                       className="card-action-btn danger"
                       onClick={() => onDeletePage(page.id)}
                       title="Xóa trang này"
+                      aria-label="Xóa trang"
                     >
                       <Trash2 size={15} />
                     </button>
                   </div>
+
+                  {pages.length > 1 && (
+                    <div className="page-reorder-row">
+                      <button
+                        type="button"
+                        className="reorder-btn"
+                        onClick={() => onMovePage(index, -1)}
+                        disabled={index === 0}
+                        aria-label="Chuyển lên trước"
+                      >
+                        <ChevronLeft size={15} />
+                        <span>Trước</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reorder-btn"
+                        onClick={() => onMovePage(index, 1)}
+                        disabled={index === pages.length - 1}
+                        aria-label="Chuyển ra sau"
+                      >
+                        <span>Sau</span>
+                        <ChevronRight size={15} />
+                      </button>
+                    </div>
+                  )}
                 </article>
               ))}
 
@@ -286,7 +298,9 @@ export function DocumentWorkspace({
                 className="add-page-card"
                 onClick={onOpenCamera}
               >
-                <Camera size={28} />
+                <div className="add-page-icon">
+                  <Camera size={24} />
+                </div>
                 <span>Quét thêm trang</span>
               </button>
             </div>
@@ -297,88 +311,118 @@ export function DocumentWorkspace({
       {pages.length > 0 && (
         <footer className="export-dock">
           <div className="export-dock-inner">
-            <div className="dock-left-actions">
+            <div className="dock-quick-icons">
               <button
                 type="button"
-                className="btn secondary"
+                className="dock-icon-btn"
                 onClick={onOpenCamera}
                 disabled={isExporting}
+                aria-label="Quét thêm trang"
               >
-                <Camera size={18} />
-                <span className="hide-xs">Quét thêm</span>
+                <Camera size={20} />
+                <span>Quét</span>
               </button>
               <button
                 type="button"
-                className="btn secondary"
+                className="dock-icon-btn"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isExporting}
+                aria-label="Thêm ảnh từ thư viện"
               >
-                <ImagePlus size={18} />
-                <span className="hide-xs">Thêm ảnh</span>
+                <ImagePlus size={20} />
+                <span>Ảnh</span>
+              </button>
+              <button
+                type="button"
+                className="dock-icon-btn"
+                onClick={onDownloadPdf}
+                disabled={isExporting}
+                aria-label="Tải xuống PDF"
+              >
+                <Download size={20} />
+                <span>Tải về</span>
               </button>
             </div>
 
-            <div className="dock-right-actions">
-              <button
-                type="button"
-                className="btn outline"
-                onClick={onDownloadPdf}
-                disabled={isExporting}
-              >
-                <Download size={18} />
-                <span>Tải PDF</span>
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={onSharePdf}
-                disabled={isExporting}
-              >
-                <Share2 size={18} />
-                <span>
-                  {isExporting
-                    ? 'Đang tạo PDF...'
-                    : canNativeShare
-                      ? 'Gửi sang app khác'
-                      : 'Xuất & Chia sẻ PDF'}
-                </span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="btn primary dock-share-cta"
+              onClick={onSharePdf}
+              disabled={isExporting}
+            >
+              <Share2 size={18} />
+              <span>
+                {isExporting
+                  ? 'Đang tạo PDF...'
+                  : canNativeShare
+                    ? 'Gửi PDF'
+                    : 'Xuất PDF'}
+              </span>
+            </button>
           </div>
         </footer>
       )}
 
-      {lightboxPage && (
+      {lightboxPage && lightboxIndex !== null && (
         <div
           className="lightbox-backdrop"
-          onClick={() => setLightboxPage(null)}
+          onClick={() => setLightboxIndex(null)}
           role="dialog"
           aria-modal="true"
         >
-          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="icon-btn dark lightbox-close"
-              onClick={() => setLightboxPage(null)}
-              aria-label="Đóng xem trước"
-            >
-              <X size={20} />
-            </button>
-            <img src={lightboxPage.processedUrl} alt="Xem trước trang tài liệu" />
-            <div className="lightbox-actions">
+          <div className="lightbox-shell" onClick={(e) => e.stopPropagation()}>
+            <header className="lightbox-topbar">
+              <span className="lightbox-counter">
+                Trang {lightboxIndex + 1} / {pages.length}
+              </span>
+              <button
+                type="button"
+                className="icon-btn dark"
+                onClick={() => setLightboxIndex(null)}
+                aria-label="Đóng xem trước"
+              >
+                <X size={21} />
+              </button>
+            </header>
+
+            <div className="lightbox-stage">
+              <img src={lightboxPage.processedUrl} alt="Xem trước trang tài liệu" />
+            </div>
+
+            <footer className="lightbox-bottombar">
+              <button
+                type="button"
+                className="tool-chip"
+                onClick={() => onQuickRotatePage(lightboxPage.id)}
+              >
+                <RotateCw size={16} />
+                <span>Xoay</span>
+              </button>
               <button
                 type="button"
                 className="btn primary sm"
                 onClick={() => {
                   const target = lightboxPage
-                  setLightboxPage(null)
+                  setLightboxIndex(null)
                   onEditPage(target)
                 }}
               >
                 <SlidersHorizontal size={16} />
-                Chỉnh lại 4 góc &amp; bộ lọc
+                <span>Chỉnh 4 góc &amp; lọc</span>
               </button>
-            </div>
+              <button
+                type="button"
+                className="tool-chip danger-chip"
+                onClick={() => {
+                  const id = lightboxPage.id
+                  setLightboxIndex(null)
+                  onDeletePage(id)
+                }}
+              >
+                <Trash2 size={16} />
+                <span>Xóa</span>
+              </button>
+            </footer>
           </div>
         </div>
       )}

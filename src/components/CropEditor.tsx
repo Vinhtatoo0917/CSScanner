@@ -350,7 +350,14 @@ export function CropEditor({
             </div>
 
             {activeCorner !== null && (
-              <div className="loupe-wrapper" aria-hidden="true">
+              <div
+                className={`loupe-wrapper ${
+                  quad[activeCorner].x < 0.5 && quad[activeCorner].y < 0.5
+                    ? 'right'
+                    : ''
+                }`}
+                aria-hidden="true"
+              >
                 <canvas ref={loupeCanvasRef} width={116} height={116} />
               </div>
             )}
