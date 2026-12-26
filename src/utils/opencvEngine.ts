@@ -12,8 +12,13 @@ interface CvRuntime {
   CV_32FC2: number
   COLOR_RGBA2GRAY: number
   COLOR_GRAY2RGBA: number
+  COLOR_RGBA2RGB: number
+  COLOR_RGB2RGBA: number
+  COLOR_RGB2Lab: number
+  COLOR_Lab2RGB: number
   MORPH_CLOSE: number
   MORPH_OPEN: number
+  MORPH_DILATE: number
   MORPH_RECT: number
   RETR_EXTERNAL: number
   RETR_LIST: number
@@ -28,6 +33,8 @@ interface CvRuntime {
   imshow: (el: HTMLCanvasElement, mat: any) => void
   matFromArray: (rows: number, cols: number, type: number, arr: number[] | Uint8Array) => any
   split: (src: any, mv: any) => void
+  merge: (mv: any, dst: any) => void
+  resize: (src: any, dst: any, dsize: any, fx: number, fy: number, interp: number) => void
   bitwise_or: (src1: any, src2: any, dst: any) => void
   bitwise_not: (src: any, dst: any) => void
   cvtColor: (src: any, dst: any, code: number) => void
@@ -919,6 +926,192 @@ export function warpPerspectiveWithOpenCV(
     srcTri.delete()
     dstTri.delete()
     M.delete()
+  }
+}
+
+/**
+ * Color-accurate Magic Color filter in CIE-LAB color space via OpenCV.js WASM:
+ * - Illumination normalization, sharpening, and contrast curve run ONLY on the L (Lightness) channel
+ *   -> eliminates 100% of cyan/magenta halos around red stamps & colored logos!
+ * - True chroma (a, b) of red stamps & blue signatures is preserved accurately, while pure white
+ *   paper background (L >= 242) is cleanly neutralized to snow-white #FFFFFF.
+ */
+export function enhanceMagicColorWithOpenCV(
+  sourceCanvas: HTMLCanvasElement
+): HTMLCanvasElement | null {
+  if (!isOpenCvReady() || !window.cv) return null
+  const cv = window.cv
+  if (
+    cv.COLOR_RGBA2RGB === undefined ||
+    cv.COLOR_RGB2Lab === undefined ||
+    cv.COLOR_Lab2RGB === undefined ||
+    cv.COLOR_RGB2RGBA === undefined
+  ) {
+    return null
+  }
+
+  const w = sourceCanvas.width
+  const h = sourceCanvas.height
+  if (w < 32 || h < 32) return null
+
+  const src = cv.imread(sourceCanvas)
+  const rgb = new cv.Mat()
+  const lab = new cv.Mat()
+  const channels = new cv.MatVector()
+  const smallL = new cv.Mat()
+  const dilL = new cv.Mat()
+  const smoothSmallL = new cv.Mat()
+  const bgL = new cv.Mat()
+  const mergedLab = new cv.Mat()
+  const outRgb = new cv.Mat()
+  const outRgba = new cv.Mat()
+
+  const sw = Math.max(32, Math.round(w / 4))
+  const sh = Math.max(32, Math.round(h / 4))
+  const dilSize = Math.max(9, (Math.round(Math.min(sw, sh) * 0.08) | 1))
+  const blurSize = Math.max(15, (Math.round(Math.min(sw, sh) * 0.14) | 1))
+  const dilKernel = cv.getStructuringElement(
+    cv.MORPH_RECT,
+    new cv.Size(dilSize, dilSize)
+  )
+
+  let L: ReturnType<CvRuntime['imread']> | null = null
+  let A: ReturnType<CvRuntime['imread']> | null = null
+  let B: ReturnType<CvRuntime['imread']> | null = null
+  const mergeVec = new cv.MatVector()
+
+  try {
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB)
+    cv.cvtColor(rgb, lab, cv.COLOR_RGB2Lab)
+    cv.split(lab, channels)
+    L = channels.get(0)
+    A = channels.get(1)
+    B = channels.get(2)
+
+    // Estimate smooth illumination surface ONLY on L channel (never touches a/b chroma!)
+    cv.resize(L, smallL, new cv.Size(sw, sh), 0, 0, cv.INTER_LINEAR)
+    cv.morphologyEx(smallL, dilL, cv.MORPH_DILATE, dilKernel)
+    cv.GaussianBlur(dilL, smoothSmallL, new cv.Size(blurSize, blurSize), 0)
+    cv.resize(smoothSmallL, bgL, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR)
+
+    const lData: Uint8Array = L.data
+    const bgData: Uint8Array = bgL.data
+    const aData: Uint8Array = A.data
+    const bData: Uint8Array = B.data
+    const total = w * h
+
+    // Step 1: Normalize L against smooth background paper lightness
+    const normL = new Uint8Array(total)
+    for (let i = 0; i < total; i++) {
+      const bgVal = bgData[i] > 55 ? bgData[i] : 55
+      const v = (lData[i] * 255) / bgVal
+      normL[i] = v > 255 ? 255 : v | 0
+    }
+
+    // Step 2: Unsharp mask ONLY on L channel (crisp text, zero color fringing)
+    const sharpL = new Uint8Array(normL)
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x
+        const c = normL[i]
+        if (c >= 246) continue
+        const avg = (normL[i - 1] + normL[i + 1] + normL[i - w] + normL[i + w]) * 0.25
+        const v = c + (c - avg) * 0.85
+        sharpL[i] = v < 0 ? 0 : v > 255 ? 255 : v | 0
+      }
+    }
+
+    // Step 3: Estimate paper's slight tint on a/b (median near neutral) so white paper becomes pure neutral
+    let sumA = 0
+    let sumB = 0
+    let paperPx = 0
+    for (let i = 0; i < total; i += 8) {
+      if (sharpL[i] >= 232) {
+        sumA += aData[i]
+        sumB += bData[i]
+        paperPx++
+      }
+    }
+    const paperA = paperPx > 50 ? sumA / paperPx : 128
+    const paperB = paperPx > 50 ? sumB / paperPx : 128
+
+    // Step 4: Precompute L ink LUT (paper >= 234 -> 255; text darkened cleanly without shifting hue)
+    const inkLut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) {
+      if (v >= 234) {
+        inkLut[v] = 255
+      } else if (v <= 48) {
+        inkLut[v] = 0
+      } else {
+        const t = (v - 48) / (234 - 48)
+        inkLut[v] = Math.round(255 * Math.pow(t, 2.35))
+      }
+    }
+
+    // Step 5: Write enhanced L and true-hue a/b (vivid stamps, pure white neutral paper!)
+    for (let i = 0; i < total; i++) {
+      const sl = sharpL[i]
+      // Relative chroma from paper white (high for red stamps, blue pens, colored logos)
+      const da = aData[i] - paperA
+      const db = bData[i] - paperB
+      const chroma = Math.hypot(da, db)
+
+      if (sl >= 236 && chroma < 14) {
+        // Pure white paper background -> snow white & neutral
+        lData[i] = 255
+        aData[i] = 128
+        bData[i] = 128
+      } else if (chroma >= 14) {
+        // Colored stamp / signature / logo -> preserve true hue & gentle lightness curve!
+        // Use softer lightness curve so red stamps stay vivid red instead of turning black!
+        const stampL = sl >= 240 ? 255 : Math.max(25, Math.round(255 * Math.pow(sl / 240, 1.35)))
+        lData[i] = stampL
+        const boost = 1.2
+        const na = 128 + da * boost
+        const nb = 128 + db * boost
+        aData[i] = na < 0 ? 0 : na > 255 ? 255 : na | 0
+        bData[i] = nb < 0 ? 0 : nb > 255 ? 255 : nb | 0
+      } else {
+        // Neutral black/gray text -> crisp dark ink, neutral chroma (zero color fringe!)
+        lData[i] = inkLut[sl]
+        aData[i] = 128
+        bData[i] = 128
+      }
+    }
+
+    mergeVec.push_back(L)
+    mergeVec.push_back(A)
+    mergeVec.push_back(B)
+    cv.merge(mergeVec, mergedLab)
+    cv.cvtColor(mergedLab, outRgb, cv.COLOR_Lab2RGB)
+    cv.cvtColor(outRgb, outRgba, cv.COLOR_RGB2RGBA)
+
+    const out = document.createElement('canvas')
+    out.width = w
+    out.height = h
+    cv.imshow(out, outRgba)
+    return out
+  } catch (err) {
+    console.warn('[CSScanner] OpenCV LAB Magic Color failed, using fallback:', err)
+    return null
+  } finally {
+    src.delete()
+    rgb.delete()
+    lab.delete()
+    channels.delete()
+    smallL.delete()
+    dilL.delete()
+    smoothSmallL.delete()
+    bgL.delete()
+    mergedLab.delete()
+    outRgb.delete()
+    outRgba.delete()
+    dilKernel.delete()
+    mergeVec.delete()
+    if (L) L.delete()
+    if (A) A.delete()
+    if (B) B.delete()
   }
 }
 

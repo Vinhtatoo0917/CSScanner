@@ -4,6 +4,7 @@ import {
   applyBwAdaptiveWithOpenCV,
   deskewCanvasWithOpenCV,
   detectA4QuadWithOpenCV,
+  enhanceMagicColorWithOpenCV,
   warpPerspectiveWithOpenCV,
 } from './opencvEngine'
 
@@ -944,6 +945,11 @@ export function applyDocumentFilter(
 
   ctx.drawImage(sourceCanvas, 0, 0)
   if (filter === 'original') return out
+
+  if (filter === 'magic') {
+    const cvMagic = enhanceMagicColorWithOpenCV(sourceCanvas)
+    if (cvMagic) return cvMagic
+  }
 
   const imgData = ctx.getImageData(0, 0, w, h)
   const data = imgData.data
