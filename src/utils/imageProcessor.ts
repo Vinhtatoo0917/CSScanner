@@ -882,35 +882,44 @@ export function applyDocumentFilter(
     return out
   }
 
-  // 'magic': CamScanner Clear Scan — pure #FFFFFF paper + deep, crisp, readable small text!
-  // Precomputed 256-entry document ink LUT:
-  //   - >= 234 snaps to pure white 255
-  //   - < 234 darkens smoothly via gamma 2.5 so thin 8pt text becomes crisp & legible (never bleached!)
-  const inkLut = new Uint8Array(256)
-  for (let v = 0; v < 256; v++) {
-    if (v >= 234) {
-      inkLut[v] = 255
-    } else {
-      const t = v / 234
-      inkLut[v] = Math.round(255 * Math.pow(t, 2.55))
-    }
-  }
-
+  // 'magic': CamScanner Clear Scan — pure #FFFFFF paper + deep, crisp, high-contrast text!
+  // Step 1: Divide by local-max paper background to flatten lighting & remove yellow cast
   for (let i = 0, p = 0; i < total; i++, p += 4) {
     const bgR = bg[p] > 50 ? bg[p] : 50
     const bgG = bg[p + 1] > 50 ? bg[p + 1] : 50
     const bgB = bg[p + 2] > 50 ? bg[p + 2] : 50
 
-    const nr = Math.min(255, ((data[p] * 255) / bgR) | 0)
-    const ng = Math.min(255, ((data[p + 1] * 255) / bgG) | 0)
-    const nb = Math.min(255, ((data[p + 2] * 255) / bgB) | 0)
+    const nr = (data[p] * 255) / bgR
+    const ng = (data[p + 1] * 255) / bgG
+    const nb = (data[p + 2] * 255) / bgB
 
-    data[p] = inkLut[nr]
-    data[p + 1] = inkLut[ng]
-    data[p + 2] = inkLut[nb]
+    data[p] = nr > 255 ? 255 : nr | 0
+    data[p + 1] = ng > 255 ? 255 : ng | 0
+    data[p + 2] = nb > 255 ? 255 : nb | 0
   }
 
-  sharpenText(data, w, h, 0.55)
+  // Step 2: Sharpen fine 8pt text strokes BEFORE ink darkening (restores blurred strokes!)
+  sharpenText(data, w, h, 0.85)
+
+  // Step 3: Strong document ink gamma LUT — snaps paper (>=232) to #FFFFFF and deepens small text to crisp black
+  const inkLut = new Uint8Array(256)
+  for (let v = 0; v < 256; v++) {
+    if (v >= 232) {
+      inkLut[v] = 255
+    } else if (v <= 55) {
+      inkLut[v] = 0
+    } else {
+      const t = (v - 55) / (232 - 55)
+      inkLut[v] = Math.round(255 * Math.pow(t, 2.85))
+    }
+  }
+
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    data[p] = inkLut[data[p]]
+    data[p + 1] = inkLut[data[p + 1]]
+    data[p + 2] = inkLut[data[p + 2]]
+  }
+
   ctx.putImageData(imgData, 0, 0)
   return out
 }

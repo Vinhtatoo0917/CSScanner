@@ -22,6 +22,7 @@ interface CvRuntime {
   THRESH_OTSU: number
   ADAPTIVE_THRESH_GAUSSIAN_C: number
   INTER_LINEAR: number
+  INTER_CUBIC: number
   BORDER_REPLICATE: number
   imread: (el: HTMLCanvasElement | HTMLImageElement) => any
   imshow: (el: HTMLCanvasElement, mat: any) => void
@@ -416,24 +417,73 @@ function detectQuadViaHoughLines(
       }
     }
 
-    // Score each candidate: prefer long straight edges closer to the outer paper boundary (not inner table rules)
-    const pickBest = (
+    // Merge all collinear segments near the best seed edge via weighted least-squares regression
+    // to eliminate 1-2 degree quantization skew!
+    const fitEdge = (
       arr: LineSeg[],
+      isHorizontal: boolean,
       scoreFn: (s: LineSeg) => number
     ): LineSeg | null => {
       if (arr.length === 0) return null
-      return arr.reduce((best, cur) => (scoreFn(cur) > scoreFn(best) ? cur : best))
+      const seed = arr.reduce((best, cur) => (scoreFn(cur) > scoreFn(best) ? cur : best))
+      const seedPos = isHorizontal ? (seed.y1 + seed.y2) / 2 : (seed.x1 + seed.x2) / 2
+
+      // Collect all segments within 2.5% perpendicular distance of seed
+      const inliers = arr.filter((s) => {
+        const pos = isHorizontal ? (s.y1 + s.y2) / 2 : (s.x1 + s.x2) / 2
+        return Math.abs(pos - seedPos) < 0.028
+      })
+
+      if (inliers.length <= 1) return seed
+
+      // Weighted linear regression: y = a*x + b (horizontal) or x = a*y + b (vertical)
+      let sw = 0
+      let su = 0
+      let sv = 0
+      let suu = 0
+      let suv = 0
+      for (const s of inliers) {
+        const wgt = s.len
+        const pts: [number, number][] = isHorizontal
+          ? [
+              [s.x1, s.y1],
+              [s.x2, s.y2],
+            ]
+          : [
+              [s.y1, s.x1],
+              [s.y2, s.x2],
+            ]
+        for (const [u, v] of pts) {
+          sw += wgt
+          su += wgt * u
+          sv += wgt * v
+          suu += wgt * u * u
+          suv += wgt * u * v
+        }
+      }
+
+      const denom = sw * suu - su * su
+      if (Math.abs(denom) < 1e-8) return seed
+      const slope = (sw * suv - su * sv) / denom
+      const intercept = (sv - slope * su) / sw
+
+      // Reject crazy slopes (> 20 degrees)
+      if (Math.abs(slope) > 0.36) return seed
+
+      if (isHorizontal) {
+        return { x1: 0, y1: intercept, x2: 1, y2: slope + intercept, len: 1 }
+      }
+      return { x1: intercept, y1: 0, x2: slope + intercept, y2: 1, len: 1 }
     }
 
-    const topLine = pickBest(topCands, (s) => s.len * (1.25 - (s.y1 + s.y2) / 2))
+    const topLine = fitEdge(topCands, true, (s) => s.len * (1.25 - (s.y1 + s.y2) / 2))
     const bottomLine =
-      pickBest(bottomCands, (s) => s.len * (0.25 + (s.y1 + s.y2) / 2)) ??
-      // If paper reaches bottom edge cleanly, allow bottom border fallback ONLY if top + left + right are strong
+      fitEdge(bottomCands, true, (s) => s.len * (0.25 + (s.y1 + s.y2) / 2)) ??
       (topLine && leftCands.length > 0 && rightCands.length > 0
         ? { x1: 0, y1: 0.99, x2: 1, y2: 0.99, len: 1 }
         : null)
-    const leftLine = pickBest(leftCands, (s) => s.len * (1.25 - (s.x1 + s.x2) / 2))
-    const rightLine = pickBest(rightCands, (s) => s.len * (0.25 + (s.x1 + s.x2) / 2))
+    const leftLine = fitEdge(leftCands, false, (s) => s.len * (1.25 - (s.x1 + s.x2) / 2))
+    const rightLine = fitEdge(rightCands, false, (s) => s.len * (0.25 + (s.x1 + s.x2) / 2))
 
     if (!topLine || !bottomLine || !leftLine || !rightLine) {
       return null
@@ -466,7 +516,7 @@ function detectQuadViaHoughLines(
       return null
     }
 
-    return trimQuadSlightly(quad, 0.008)
+    return trimQuadSlightly(quad, 0.014)
   } catch {
     return null
   } finally {
@@ -752,7 +802,7 @@ export function warpPerspectiveWithOpenCV(
       dst,
       M,
       new cv.Size(outW, outH),
-      cv.INTER_LINEAR,
+      cv.INTER_CUBIC ?? cv.INTER_LINEAR,
       cv.BORDER_REPLICATE,
       new cv.Scalar()
     )
