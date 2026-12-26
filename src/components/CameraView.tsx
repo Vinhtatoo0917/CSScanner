@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   Camera,
   ImagePlus,
   RefreshCw,
   ScanLine,
+  Sparkles,
   X,
   Zap,
   ZapOff,
 } from 'lucide-react'
+import type { Quad } from '../types'
+import { detectA4QuadWithAI, isAiReady } from '../utils/aiDetector'
 
 interface CameraViewProps {
   onCapture: (dataUrl: string) => void
@@ -34,6 +37,38 @@ function getVisibleVideoRoi(
   return { sx, sy, sw, sh }
 }
 
+function maxCornerDelta(a: Quad, b: Quad): number {
+  let maxD = 0
+  for (let i = 0; i < 4; i++) {
+    const d = Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y)
+    if (d > maxD) maxD = d
+  }
+  return maxD
+}
+
+function lerpQuad(prev: Quad, next: Quad, alpha: number): Quad {
+  return [
+    {
+      x: prev[0].x + (next[0].x - prev[0].x) * alpha,
+      y: prev[0].y + (next[0].y - prev[0].y) * alpha,
+    },
+    {
+      x: prev[1].x + (next[1].x - prev[1].x) * alpha,
+      y: prev[1].y + (next[1].y - prev[1].y) * alpha,
+    },
+    {
+      x: prev[2].x + (next[2].x - prev[2].x) * alpha,
+      y: prev[2].y + (next[2].y - prev[2].y) * alpha,
+    },
+    {
+      x: prev[3].x + (next[3].x - prev[3].x) * alpha,
+      y: prev[3].y + (next[3].y - prev[3].y) * alpha,
+    },
+  ]
+}
+
+const STEADY_FRAMES_NEEDED = 3
+
 export function CameraView({
   onCapture,
   onPickFiles,
@@ -44,16 +79,63 @@ export function CameraView({
   const streamRef = useRef<MediaStream | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const nativeCamInputRef = useRef<HTMLInputElement | null>(null)
+  const capturedLockRef = useRef(false)
+  const prevQuadRef = useRef<Quad | null>(null)
+  const steadyRef = useRef(0)
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
+  const [autoCapture, setAutoCapture] = useState(true)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [shutterFlash, setShutterFlash] = useState(false)
+  const [liveQuad, setLiveQuad] = useState<Quad | null>(null)
+  const [steadyProgress, setSteadyProgress] = useState(0)
+
+  const handleCapture = useCallback(() => {
+    const video = videoRef.current
+    if (!video || !cameraReady || video.videoWidth === 0 || capturedLockRef.current) {
+      return
+    }
+    capturedLockRef.current = true
+    setShutterFlash(true)
+    setTimeout(() => setShutterFlash(false), 140)
+
+    const roi = getVisibleVideoRoi(video)
+    const maxDim = 2200
+    const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(100, Math.round(roi.sw * downscale))
+    canvas.height = Math.max(100, Math.round(roi.sh * downscale))
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      capturedLockRef.current = false
+      return
+    }
+
+    ctx.drawImage(
+      video,
+      roi.sx,
+      roi.sy,
+      roi.sw,
+      roi.sh,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    )
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+    onCapture(dataUrl)
+  }, [cameraReady, onCapture])
 
   useEffect(() => {
     let cancelled = false
+    capturedLockRef.current = false
+    prevQuadRef.current = null
+    steadyRef.current = 0
+    setLiveQuad(null)
+    setSteadyProgress(0)
 
     async function startCamera() {
       setCameraReady(false)
@@ -126,6 +208,82 @@ export function CameraView({
     }
   }, [facingMode])
 
+  // Live AI DocAligner overlay + Auto-Capture loop
+  useEffect(() => {
+    if (!cameraReady) return
+
+    let stopped = false
+    const probeCanvas = document.createElement('canvas')
+
+    const runLoop = async () => {
+      if (stopped || capturedLockRef.current) return
+      const video = videoRef.current
+
+      if (
+        video &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0 &&
+        isAiReady()
+      ) {
+        const roi = getVisibleVideoRoi(video)
+        const maxSide = 320
+        const scale = Math.min(1, maxSide / Math.max(roi.sw, roi.sh))
+        const pw = Math.max(64, Math.round(roi.sw * scale))
+        const ph = Math.max(64, Math.round(roi.sh * scale))
+        if (probeCanvas.width !== pw) probeCanvas.width = pw
+        if (probeCanvas.height !== ph) probeCanvas.height = ph
+
+        const pCtx = probeCanvas.getContext('2d')
+        if (pCtx) {
+          pCtx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, pw, ph)
+          const res = await detectA4QuadWithAI(probeCanvas, {
+            trimInset: 0,
+            minConfidence: 0.45,
+            skipIfBusy: true,
+          })
+
+          if (stopped || capturedLockRef.current) return
+
+          if (res) {
+            const prev = prevQuadRef.current
+            const smoothed = prev ? lerpQuad(prev, res.quad, 0.45) : res.quad
+            const delta = prev ? maxCornerDelta(prev, res.quad) : 1
+            prevQuadRef.current = smoothed
+            setLiveQuad(smoothed)
+
+            if (autoCapture && delta < 0.025 && res.confidence >= 0.5) {
+              steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
+              setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
+              if (steadyRef.current >= STEADY_FRAMES_NEEDED) {
+                handleCapture()
+                return
+              }
+            } else {
+              steadyRef.current = 0
+              setSteadyProgress(0)
+            }
+          } else {
+            prevQuadRef.current = null
+            steadyRef.current = 0
+            setLiveQuad(null)
+            setSteadyProgress(0)
+          }
+        }
+      }
+
+      if (!stopped && !capturedLockRef.current) {
+        timerId = window.setTimeout(runLoop, 260)
+      }
+    }
+
+    let timerId = window.setTimeout(runLoop, 350)
+    return () => {
+      stopped = true
+      window.clearTimeout(timerId)
+    }
+  }, [cameraReady, autoCapture, handleCapture])
+
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0]
     if (!track) return
@@ -140,37 +298,9 @@ export function CameraView({
     }
   }
 
-  const handleCapture = () => {
-    const video = videoRef.current
-    if (!video || !cameraReady || video.videoWidth === 0) return
-
-    setShutterFlash(true)
-    setTimeout(() => setShutterFlash(false), 140)
-
-    // Capture full visible frame (up to 2200px) so small A4 text stays razor-sharp
-    const roi = getVisibleVideoRoi(video)
-    const maxDim = 2200
-    const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.max(100, Math.round(roi.sw * downscale))
-    canvas.height = Math.max(100, Math.round(roi.sh * downscale))
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    ctx.drawImage(
-      video,
-      roi.sx,
-      roi.sy,
-      roi.sw,
-      roi.sh,
-      0,
-      0,
-      canvas.width,
-      canvas.height
-    )
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
-    onCapture(dataUrl)
-  }
+  const polygonPoints = liveQuad
+    ? liveQuad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')
+    : ''
 
   return (
     <div className="camera-screen">
@@ -184,12 +314,21 @@ export function CameraView({
           <X size={22} />
         </button>
 
-        <div className="camera-badge">
-          <span className="dot" />
+        <button
+          type="button"
+          className={`tool-chip ${autoCapture ? 'active-chip' : ''}`}
+          onClick={() => {
+            setAutoCapture((v) => !v)
+            steadyRef.current = 0
+            setSteadyProgress(0)
+          }}
+        >
+          <Sparkles size={15} />
           <span>
-            Quét giấy A4{pageCount > 0 ? ` • ${pageCount} trang` : ''}
+            {autoCapture ? 'Tự chụp: Bật' : 'Tự chụp: Tắt'}
+            {pageCount > 0 ? ` • ${pageCount}` : ''}
           </span>
-        </div>
+        </button>
 
         <div className="camera-top-actions">
           {torchSupported && (
@@ -251,20 +390,67 @@ export function CameraView({
             />
             {shutterFlash && <div className="shutter-flash" />}
 
-            {/* Clean A4 reference guide — actual crop is auto-detected tightly after capture */}
-            <div className="camera-a4-guide" aria-hidden="true">
-              <div className="a4-guide-box">
-                <span className="a4-corner tl" />
-                <span className="a4-corner tr" />
-                <span className="a4-corner bl" />
-                <span className="a4-corner br" />
+            {liveQuad ? (
+              <svg
+                className="camera-live-crop-svg"
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <defs>
+                  <mask id="live-ai-crop-mask">
+                    <rect x="0" y="0" width="100" height="100" fill="white" />
+                    <polygon points={polygonPoints} fill="black" />
+                  </mask>
+                </defs>
+                <rect
+                  x="0"
+                  y="0"
+                  width="100"
+                  height="100"
+                  fill="rgba(2, 6, 23, 0.35)"
+                  mask="url(#live-ai-crop-mask)"
+                />
+                <polygon
+                  points={polygonPoints}
+                  fill="rgba(16, 185, 129, 0.14)"
+                  stroke="#10b981"
+                  strokeWidth="1.0"
+                  vectorEffect="non-scaling-stroke"
+                />
+                {liveQuad.map((pt, idx) => (
+                  <circle
+                    key={idx}
+                    cx={pt.x * 100}
+                    cy={pt.y * 100}
+                    r="1.4"
+                    fill="#10b981"
+                    stroke="#ffffff"
+                    strokeWidth="0.45"
+                  />
+                ))}
+              </svg>
+            ) : (
+              <div className="camera-a4-guide" aria-hidden="true">
+                <div className="a4-guide-box">
+                  <span className="a4-corner tl" />
+                  <span className="a4-corner tr" />
+                  <span className="a4-corner bl" />
+                  <span className="a4-corner br" />
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="camera-status-bar" aria-live="polite">
-              <div className="live-status-pill">
+              <div className={`live-status-pill ${liveQuad ? 'detected' : ''}`}>
                 <ScanLine size={15} />
-                <span>Đưa trọn 4 góc tờ giấy A4 vào khung rồi bấm chụp</span>
+                <span>
+                  {liveQuad
+                    ? autoCapture && steadyProgress > 0
+                      ? 'Giữ chắc tay — Đang tự động chụp...'
+                      : 'AI đã bắt gọn 4 góc A4 — Giữ yên hoặc bấm chụp'
+                    : 'Đưa trọn 4 góc tờ giấy A4 vào khung'}
+                </span>
               </div>
             </div>
           </>
@@ -287,6 +473,14 @@ export function CameraView({
           onClick={handleCapture}
           disabled={!cameraReady}
           aria-label="Chụp và tự động cắt giấy A4"
+          style={
+            steadyProgress > 0
+              ? {
+                  borderColor: '#10b981',
+                  boxShadow: `0 0 0 ${Math.round(steadyProgress * 6)}px rgba(16, 185, 129, 0.35)`,
+                }
+              : undefined
+          }
         >
           <span className="shutter-inner" />
         </button>

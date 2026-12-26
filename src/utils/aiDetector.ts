@@ -2,24 +2,34 @@ import { Quadscan } from 'quadscan'
 import type { Quad } from '../types'
 
 export type AiStatus = 'idle' | 'loading' | 'ready' | 'failed'
+export type AiModelName = 'fastvit' | 'lcnet'
 
 let status: AiStatus = 'idle'
+let activeModel: AiModelName = 'fastvit'
 let scanner: Quadscan | null = null
 let initPromise: Promise<boolean> | null = null
-const listeners = new Set<(next: AiStatus) => void>()
+let isScanning = false
+const listeners = new Set<(next: AiStatus, model: AiModelName) => void>()
 
-function setStatus(next: AiStatus) {
+function setStatus(next: AiStatus, model: AiModelName = activeModel) {
   status = next
-  listeners.forEach((cb) => cb(next))
+  activeModel = model
+  listeners.forEach((cb) => cb(next, model))
 }
 
 export function getAiStatus(): AiStatus {
   return status
 }
 
-export function subscribeAiStatus(cb: (next: AiStatus) => void): () => void {
+export function getAiModelName(): AiModelName {
+  return activeModel
+}
+
+export function subscribeAiStatus(
+  cb: (next: AiStatus, model: AiModelName) => void
+): () => void {
   listeners.add(cb)
-  cb(status)
+  cb(status, activeModel)
   return () => {
     listeners.delete(cb)
   }
@@ -30,35 +40,38 @@ export function isAiReady(): boolean {
 }
 
 /**
- * Pre-loads the DocAligner ONNX neural network (LCNet-100, ~4.5MB, cached by browser)
- * in the background so document detection runs instantaneously on capture.
+ * Pre-loads the DocAligner ONNX neural network:
+ * Tries FastViT-T8 first (Apple Vision Transformer backbone — highest corner accuracy),
+ * falls back automatically to LCNet-100 if FastViT cannot be fetched.
  */
 export function initAiDetector(): Promise<boolean> {
   if (isAiReady()) return Promise.resolve(true)
   if (initPromise) return initPromise
 
-  setStatus('loading')
+  setStatus('loading', 'fastvit')
 
   initPromise = (async () => {
-    try {
-      const instance = new Quadscan({ model: 'lcnet' })
-      await instance.initialize()
-      scanner = instance
-      setStatus('ready')
-      return true
-    } catch (err) {
-      console.warn('[CSScanner] AI DocAligner init failed, will use OpenCV fallback:', err)
-      scanner = null
-      setStatus('failed')
-      initPromise = null
-      return false
+    for (const preset of ['fastvit', 'lcnet'] as const) {
+      try {
+        const instance = new Quadscan({ model: preset })
+        await instance.initialize()
+        scanner = instance
+        setStatus('ready', preset)
+        return true
+      } catch (err) {
+        console.warn(`[CSScanner] AI DocAligner (${preset}) failed:`, err)
+      }
     }
+    scanner = null
+    setStatus('failed', 'lcnet')
+    initPromise = null
+    return false
   })()
 
   return initPromise
 }
 
-export async function waitAiBrief(maxMs = 4500): Promise<boolean> {
+export async function waitAiBrief(maxMs = 5000): Promise<boolean> {
   if (isAiReady()) return true
   if (status === 'failed') return false
   const p = initAiDetector()
@@ -74,27 +87,33 @@ export interface AiQuadResult {
 }
 
 /**
- * Runs DocAligner neural network to predict the exact 4 corners of an A4 document
- * regardless of tilt angle, bright beige desks, shadows, or cluttered backgrounds.
+ * Runs DocAligner neural network on an HTMLImageElement or HTMLCanvasElement
+ * to predict the exact 4 corners of an A4 document.
  */
 export async function detectA4QuadWithAI(
-  img: HTMLImageElement
+  source: HTMLImageElement | HTMLCanvasElement,
+  options?: { trimInset?: number; minConfidence?: number; skipIfBusy?: boolean }
 ): Promise<AiQuadResult | null> {
   if (!isAiReady() || !scanner) return null
-  if (img.naturalWidth < 32 || img.naturalHeight < 32) return null
+  if (options?.skipIfBusy && isScanning) return null
 
+  const w =
+    source instanceof HTMLImageElement ? source.naturalWidth : source.width
+  const h =
+    source instanceof HTMLImageElement ? source.naturalHeight : source.height
+  if (w < 32 || h < 32) return null
+
+  isScanning = true
   try {
-    const result = await scanner.scan(img, {
+    const result = await scanner.scan(source, {
       mode: 'detect',
-      minDetectionConfidence: 0.3,
+      minDetectionConfidence: options?.minConfidence ?? 0.3,
     })
 
     if (!result.success || !result.corners) {
       return null
     }
 
-    const w = img.naturalWidth
-    const h = img.naturalHeight
     const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
     const norm = (pt: { x: number; y: number }) => ({
       x: clamp01(pt.x / w),
@@ -108,10 +127,13 @@ export async function detectA4QuadWithAI(
       norm(result.corners.bottomLeft),
     ]
 
-    // Tiny 0.5% inward trim to eliminate any stray 1px background fringe
+    const inset = options?.trimInset ?? 0.005
+    if (inset <= 0) {
+      return { quad, confidence: result.confidence ?? 0.9 }
+    }
+
     const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4
     const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4
-    const inset = 0.005
     const trimmed: Quad = [
       { x: quad[0].x + (cx - quad[0].x) * inset, y: quad[0].y + (cy - quad[0].y) * inset },
       { x: quad[1].x + (cx - quad[1].x) * inset, y: quad[1].y + (cy - quad[1].y) * inset },
@@ -126,5 +148,7 @@ export async function detectA4QuadWithAI(
   } catch (err) {
     console.warn('[CSScanner] AI detection error:', err)
     return null
+  } finally {
+    isScanning = false
   }
 }

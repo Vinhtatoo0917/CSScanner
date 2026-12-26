@@ -2,6 +2,7 @@ import type { FilterType, Point, Quad, RotationDegrees } from '../types'
 import { detectA4QuadWithAI } from './aiDetector'
 import {
   applyBwAdaptiveWithOpenCV,
+  deskewCanvasWithOpenCV,
   detectA4QuadWithOpenCV,
   warpPerspectiveWithOpenCV,
 } from './opencvEngine'
@@ -1068,6 +1069,7 @@ export async function renderProcessedPage(
   const img = await loadImage(originalUrl)
   const warped = warpPerspective(img, quad, maxOutputDim)
   const filtered = applyDocumentFilter(warped, filter)
-  const rotated = rotateCanvas(filtered, rotation)
+  const deskewed = deskewCanvasWithOpenCV(filtered)
+  const rotated = rotateCanvas(deskewed, rotation)
   return rotated.toDataURL('image/jpeg', 0.92)
 }

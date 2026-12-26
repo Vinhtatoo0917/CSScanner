@@ -1,0 +1,19 @@
+{
+  "name": "CSScanner Web — Quét tài liệu AI & Xuất PDF",
+  "short_name": "CSScanner",
+  "description": "Quét tài liệu bằng AI DocAligner, tự động cắt giấy A4, làm nét rõ chữ và xuất file PDF gửi sang ứng dụng khác.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

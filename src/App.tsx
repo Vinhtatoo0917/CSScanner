@@ -13,6 +13,7 @@ import {
   initAiDetector,
   subscribeAiStatus,
   waitAiBrief,
+  type AiModelName,
   type AiStatus,
 } from './utils/aiDetector'
 import {
@@ -64,10 +65,14 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [canNativeShare] = useState<boolean>(() => canShareFiles())
   const [aiStatus, setAiStatus] = useState<AiStatus>('idle')
+  const [aiModel, setAiModel] = useState<AiModelName>('fastvit')
   const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('idle')
 
   useEffect(() => {
-    const unsubAi = subscribeAiStatus(setAiStatus)
+    const unsubAi = subscribeAiStatus((st, model) => {
+      setAiStatus(st)
+      setAiModel(model)
+    })
     const unsubCv = subscribeOpenCvStatus(setOpenCvStatus)
     void initAiDetector()
     void initOpenCv()
@@ -352,6 +357,7 @@ export default function App() {
           isExporting={isExporting}
           canNativeShare={canNativeShare}
           aiStatus={aiStatus}
+          aiModel={aiModel}
           openCvStatus={openCvStatus}
           onChangeDocName={setDocName}
           onChangePageSize={setPageSize}

@@ -961,3 +961,109 @@ export function applyBwAdaptiveWithOpenCV(
     rgba.delete()
   }
 }
+
+/**
+ * Post-crop Auto-Deskew: measures the median tilt of horizontal text/table lines
+ * via OpenCV HoughLinesP and smoothly rotates the page back to exact 0.0°
+ * when a subtle 0.5°..7° residual skew is detected.
+ */
+export function deskewCanvasWithOpenCV(
+  sourceCanvas: HTMLCanvasElement
+): HTMLCanvasElement {
+  if (!isOpenCvReady() || !window.cv) return sourceCanvas
+  const cv = window.cv
+
+  const w0 = sourceCanvas.width
+  const h0 = sourceCanvas.height
+  if (w0 < 120 || h0 < 120) return sourceCanvas
+
+  const maxSide = 480
+  const scale = Math.min(1, maxSide / Math.max(w0, h0))
+  const w = Math.max(64, Math.round(w0 * scale))
+  const h = Math.max(64, Math.round(h0 * scale))
+
+  const probe = document.createElement('canvas')
+  probe.width = w
+  probe.height = h
+  const pCtx = probe.getContext('2d')
+  if (!pCtx) return sourceCanvas
+  pCtx.drawImage(sourceCanvas, 0, 0, w, h)
+
+  const src = cv.imread(probe)
+  const gray = new cv.Mat()
+  const edges = new cv.Mat()
+  const lines = new cv.Mat()
+
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
+    cv.Canny(gray, edges, 50, 150)
+    const minLen = Math.round(w * 0.2)
+    cv.HoughLinesP(edges, lines, 1, Math.PI / 360, 45, minLen, 12)
+
+    const angles: { deg: number; weight: number }[] = []
+    for (let i = 0; i < lines.rows; i++) {
+      const x1 = lines.data32S[i * 4]
+      const y1 = lines.data32S[i * 4 + 1]
+      const x2 = lines.data32S[i * 4 + 2]
+      const y2 = lines.data32S[i * 4 + 3]
+
+      // Ignore lines glued to the outer 2% border
+      if (y1 < h * 0.02 || y1 > h * 0.98) continue
+
+      const dx = x2 - x1
+      const dy = y2 - y1
+      const len = Math.hypot(dx, dy)
+      if (len < minLen) continue
+
+      let deg = (Math.atan2(dy, dx) * 180) / Math.PI
+      if (deg > 90) deg -= 180
+      if (deg < -90) deg += 180
+
+      if (Math.abs(deg) <= 7.5) {
+        angles.push({ deg, weight: len })
+      }
+    }
+
+    if (angles.length < 3) return sourceCanvas
+
+    // Weighted median angle
+    angles.sort((a, b) => a.deg - b.deg)
+    const totalWeight = angles.reduce((s, a) => s + a.weight, 0)
+    let acc = 0
+    let medianDeg = 0
+    for (const a of angles) {
+      acc += a.weight
+      if (acc >= totalWeight * 0.5) {
+        medianDeg = a.deg
+        break
+      }
+    }
+
+    // Only correct noticeable subtle skew (0.45° .. 6.5°)
+    if (Math.abs(medianDeg) < 0.45 || Math.abs(medianDeg) > 6.5) {
+      return sourceCanvas
+    }
+
+    const out = document.createElement('canvas')
+    out.width = w0
+    out.height = h0
+    const ctx = out.getContext('2d')
+    if (!ctx) return sourceCanvas
+
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, w0, h0)
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.translate(w0 / 2, h0 / 2)
+    ctx.rotate((-medianDeg * Math.PI) / 180)
+    ctx.drawImage(sourceCanvas, -w0 / 2, -h0 / 2)
+    return out
+  } catch {
+    return sourceCanvas
+  } finally {
+    src.delete()
+    gray.delete()
+    edges.delete()
+    lines.delete()
+  }
+}
