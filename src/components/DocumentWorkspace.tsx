@@ -69,12 +69,22 @@ export function DocumentWorkspace({
   onDownloadPdf,
 }: DocumentWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const touchStartXRef = useRef<number | null>(null)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
   const lightboxPage =
     lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < pages.length
       ? pages[lightboxIndex]
       : null
+
+  const goLightbox = (delta: -1 | 1) => {
+    setLightboxIndex((cur) => {
+      if (cur === null) return null
+      const next = cur + delta
+      if (next < 0 || next >= pages.length) return cur
+      return next
+    })
+  }
 
   return (
     <div className="workspace-shell">
@@ -385,8 +395,42 @@ export function DocumentWorkspace({
               </button>
             </header>
 
-            <div className="lightbox-stage">
+            <div
+              className="lightbox-stage"
+              onTouchStart={(e) => {
+                touchStartXRef.current = e.touches[0]?.clientX ?? null
+              }}
+              onTouchEnd={(e) => {
+                const startX = touchStartXRef.current
+                touchStartXRef.current = null
+                if (startX === null) return
+                const endX = e.changedTouches[0]?.clientX ?? startX
+                const dx = endX - startX
+                if (dx > 48) goLightbox(-1)
+                else if (dx < -48) goLightbox(1)
+              }}
+            >
+              {pages.length > 1 && lightboxIndex > 0 && (
+                <button
+                  type="button"
+                  className="lightbox-nav prev"
+                  onClick={() => goLightbox(-1)}
+                  aria-label="Trang trước"
+                >
+                  <ChevronLeft size={24} />
+                </button>
+              )}
               <img src={lightboxPage.processedUrl} alt="Xem trước trang tài liệu" />
+              {pages.length > 1 && lightboxIndex < pages.length - 1 && (
+                <button
+                  type="button"
+                  className="lightbox-nav next"
+                  onClick={() => goLightbox(1)}
+                  aria-label="Trang sau"
+                >
+                  <ChevronRight size={24} />
+                </button>
+              )}
             </div>
 
             <footer className="lightbox-bottombar">

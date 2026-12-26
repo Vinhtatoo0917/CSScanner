@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { CameraView } from './components/CameraView'
 import { CropEditor } from './components/CropEditor'
 import { DocumentWorkspace } from './components/DocumentWorkspace'
+import { ScanReviewSheet } from './components/ScanReviewSheet'
 import type {
   FilterType,
   PageSizeOption,
@@ -41,6 +42,13 @@ type AppView =
   | { mode: 'workspace' }
   | { mode: 'camera' }
   | {
+      mode: 'review'
+      originalUrl: string
+      processedUrl: string
+      quad: Quad
+      filter: FilterType
+    }
+  | {
       mode: 'editor'
       originalUrl: string
       editingPageId?: string
@@ -52,6 +60,21 @@ type AppView =
 interface ToastState {
   message: string
   tone: 'info' | 'success' | 'error'
+  undoAction?: () => void
+}
+
+const FILTER_PREF_KEY = 'csscanner-preferred-filter'
+
+function readPreferredFilter(): FilterType {
+  try {
+    const saved = localStorage.getItem(FILTER_PREF_KEY)
+    if (saved === 'magic' || saved === 'bw' || saved === 'grayscale' || saved === 'original') {
+      return saved
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'magic'
 }
 
 export default function App() {
@@ -59,6 +82,9 @@ export default function App() {
   const [hydrated, setHydrated] = useState(false)
   const [docName, setDocName] = useState<string>(() => formatDefaultDocName())
   const [pageSize, setPageSize] = useState<PageSizeOption>('a4')
+  const [preferredFilter, setPreferredFilter] = useState<FilterType>(() =>
+    readPreferredFilter()
+  )
   const [view, setView] = useState<AppView>({ mode: 'workspace' })
   const [isExporting, setIsExporting] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
@@ -84,13 +110,27 @@ export default function App() {
     }
   }, [])
 
-  const showToast = (message: string, tone: ToastState['tone'] = 'info') => {
-    setToast({ message, tone })
+  const showToast = (
+    message: string,
+    tone: ToastState['tone'] = 'info',
+    undoAction?: () => void
+  ) => {
+    setToast({ message, tone, undoAction })
+  }
+
+  const rememberFilter = (next: FilterType) => {
+    setPreferredFilter(next)
+    try {
+      localStorage.setItem(FILTER_PREF_KEY, next)
+    } catch {
+      // ignore storage errors
+    }
   }
 
   useEffect(() => {
     if (!toast) return
-    const t = window.setTimeout(() => setToast(null), 2600)
+    const ms = toast.undoAction ? 4500 : 2600
+    const t = window.setTimeout(() => setToast(null), ms)
     return () => window.clearTimeout(t)
   }, [toast])
 
@@ -117,41 +157,57 @@ export default function App() {
 
   const handleCameraCapture = async (rawDataUrl: string) => {
     setIsImporting(true)
-    setView({ mode: 'workspace' })
     await yieldForPaint()
     try {
       await waitAiBrief(4500)
       const img = await loadImage(rawDataUrl)
-      const { quad, detected, engine } = await detectDocumentQuadBestAsync(img)
+      const { quad } = await detectDocumentQuadBestAsync(img)
       const processedUrl = await renderProcessedPage(
         rawDataUrl,
         quad,
-        'magic',
+        preferredFilter,
         0,
         1600
       )
-      const newPage: ScannedPage = {
-        id: crypto.randomUUID(),
+      setView({
+        mode: 'review',
         originalUrl: rawDataUrl,
         processedUrl,
         quad,
-        filter: 'magic',
-        rotation: 0,
-        createdAt: Date.now(),
-      }
-      setPages((prev) => [...prev, newPage])
-      showToast(
-        engine === 'ai'
-          ? 'AI đã tự động cắt A4 & làm nét xong!'
-          : detected
-            ? 'Đã tự động cắt A4 & làm nét xong!'
-            : 'Đã xử lý xong — bấm "Sửa" nếu cần căn lại góc.',
-        'success'
-      )
+        filter: preferredFilter,
+      })
     } catch {
+      setView({ mode: 'workspace' })
       showToast('Không thể xử lý ảnh từ camera. Vui lòng thử lại.', 'error')
     } finally {
       setIsImporting(false)
+    }
+  }
+
+  const commitReviewPage = (
+    result: {
+      processedUrl: string
+      quad: Quad
+      filter: FilterType
+      rotation: RotationDegrees
+    },
+    nextMode: 'camera' | 'workspace'
+  ) => {
+    if (view.mode !== 'review') return
+    rememberFilter(result.filter)
+    const newPage: ScannedPage = {
+      id: crypto.randomUUID(),
+      originalUrl: view.originalUrl,
+      processedUrl: result.processedUrl,
+      quad: result.quad,
+      filter: result.filter,
+      rotation: result.rotation,
+      createdAt: Date.now(),
+    }
+    setPages((prev) => [...prev, newPage])
+    setView({ mode: nextMode })
+    if (nextMode === 'workspace') {
+      showToast('Đã lưu trang tài liệu — sẵn sàng xuất PDF!', 'success')
     }
   }
 
@@ -175,7 +231,7 @@ export default function App() {
         const processedUrl = await renderProcessedPage(
           normalized,
           quad,
-          'magic',
+          preferredFilter,
           0,
           1600
         )
@@ -184,7 +240,7 @@ export default function App() {
           originalUrl: normalized,
           processedUrl,
           quad,
-          filter: 'magic',
+          filter: preferredFilter,
           rotation: 0,
           createdAt: Date.now(),
         })
@@ -278,7 +334,19 @@ export default function App() {
   }
 
   const handleDeletePage = (pageId: string) => {
+    const idx = pages.findIndex((p) => p.id === pageId)
+    if (idx === -1) return
+    const removed = pages[idx]
     setPages((prev) => prev.filter((p) => p.id !== pageId))
+    showToast('Đã xóa 1 trang.', 'info', () => {
+      setPages((prev) => {
+        if (prev.some((p) => p.id === removed.id)) return prev
+        const next = [...prev]
+        next.splice(Math.min(idx, next.length), 0, removed)
+        return next
+      })
+      setToast(null)
+    })
   }
 
   const handleClearAll = () => {
@@ -346,6 +414,28 @@ export default function App() {
         />
       )}
 
+      {view.mode === 'review' && (
+        <ScanReviewSheet
+          originalUrl={view.originalUrl}
+          initialProcessedUrl={view.processedUrl}
+          quad={view.quad}
+          initialFilter={view.filter}
+          pageNumber={pages.length + 1}
+          onRetake={() => setView({ mode: 'camera' })}
+          onEditCorners={({ quad, filter, rotation }) =>
+            setView({
+              mode: 'editor',
+              originalUrl: view.originalUrl,
+              initialQuad: quad,
+              initialFilter: filter,
+              initialRotation: rotation,
+            })
+          }
+          onSaveAndContinue={(res) => commitReviewPage(res, 'camera')}
+          onSaveAndFinish={(res) => commitReviewPage(res, 'workspace')}
+        />
+      )}
+
       {view.mode === 'editor' && (
         <CropEditor
           originalUrl={view.originalUrl}
@@ -401,14 +491,18 @@ export default function App() {
       )}
 
       {toast && (
-        <button
-          type="button"
-          className={`toast-banner ${toast.tone}`}
-          role="status"
-          onClick={() => setToast(null)}
-        >
-          {toast.message}
-        </button>
+        <div className={`toast-banner ${toast.tone}`} role="status">
+          <span onClick={() => setToast(null)}>{toast.message}</span>
+          {toast.undoAction && (
+            <button
+              type="button"
+              className="toast-undo-btn"
+              onClick={toast.undoAction}
+            >
+              Hoàn tác
+            </button>
+          )}
+        </div>
       )}
     </>
   )
