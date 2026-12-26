@@ -99,11 +99,14 @@ export function CameraView({
       return
     }
     capturedLockRef.current = true
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(15)
+    }
     setShutterFlash(true)
-    setTimeout(() => setShutterFlash(false), 140)
+    setTimeout(() => setShutterFlash(false), 120)
 
     const roi = getVisibleVideoRoi(video)
-    const maxDim = 2200
+    const maxDim = 1800
     const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(100, Math.round(roi.sw * downscale))
@@ -125,7 +128,12 @@ export function CameraView({
       canvas.width,
       canvas.height
     )
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+    // Release camera tracks immediately so phone RAM/GPU is free for AI + OpenCV processing
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop())
+      streamRef.current = null
+    }
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
     onCapture(dataUrl)
   }, [cameraReady, onCapture])
 
@@ -159,8 +167,8 @@ export function CameraView({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 3840 },
-            height: { ideal: 2160 },
+            width: { ideal: 2560 },
+            height: { ideal: 1440 },
           },
           audio: false,
         })
@@ -220,6 +228,7 @@ export function CameraView({
       const video = videoRef.current
 
       if (
+        !document.hidden &&
         video &&
         video.readyState >= 2 &&
         video.videoWidth > 0 &&

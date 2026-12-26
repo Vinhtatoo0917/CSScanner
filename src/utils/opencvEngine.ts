@@ -978,6 +978,7 @@ export function enhanceMagicColorWithOpenCV(
   let L: ReturnType<CvRuntime['imread']> | null = null
   let A: ReturnType<CvRuntime['imread']> | null = null
   let B: ReturnType<CvRuntime['imread']> | null = null
+  let earlyFreed = false
   const mergeVec = new cv.MatVector()
 
   try {
@@ -993,6 +994,16 @@ export function enhanceMagicColorWithOpenCV(
     cv.morphologyEx(smallL, dilL, cv.MORPH_DILATE, dilKernel)
     cv.GaussianBlur(dilL, smoothSmallL, new cv.Size(blurSize, blurSize), 0)
     cv.resize(smoothSmallL, bgL, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR)
+
+    // Free intermediate mats early to keep peak WASM RAM low on iPhone/mobile browsers
+    src.delete()
+    rgb.delete()
+    lab.delete()
+    smallL.delete()
+    dilL.delete()
+    smoothSmallL.delete()
+    dilKernel.delete()
+    earlyFreed = true
 
     const lData: Uint8Array = L.data
     const bgData: Uint8Array = bgL.data
@@ -1096,18 +1107,20 @@ export function enhanceMagicColorWithOpenCV(
     console.warn('[CSScanner] OpenCV LAB Magic Color failed, using fallback:', err)
     return null
   } finally {
-    src.delete()
-    rgb.delete()
-    lab.delete()
+    if (!earlyFreed) {
+      src.delete()
+      rgb.delete()
+      lab.delete()
+      smallL.delete()
+      dilL.delete()
+      smoothSmallL.delete()
+      dilKernel.delete()
+    }
     channels.delete()
-    smallL.delete()
-    dilL.delete()
-    smoothSmallL.delete()
     bgL.delete()
     mergedLab.delete()
     outRgb.delete()
     outRgba.delete()
-    dilKernel.delete()
     mergeVec.delete()
     if (L) L.delete()
     if (A) A.delete()

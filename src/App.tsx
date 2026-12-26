@@ -74,8 +74,10 @@ export default function App() {
       setAiModel(model)
     })
     const unsubCv = subscribeOpenCvStatus(setOpenCvStatus)
-    void initAiDetector()
-    void initOpenCv()
+    // Staged WASM loading: load AI DocAligner first, then OpenCV so mobile RAM & CPU stay smooth
+    void initAiDetector().finally(() => {
+      void initOpenCv()
+    })
     return () => {
       unsubAi()
       unsubCv()
@@ -88,7 +90,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return
-    const t = window.setTimeout(() => setToast(null), 4000)
+    const t = window.setTimeout(() => setToast(null), 2600)
     return () => window.clearTimeout(t)
   }, [toast])
 
@@ -108,8 +110,15 @@ export default function App() {
     savePages(pages)
   }, [pages, hydrated])
 
+  const yieldForPaint = () =>
+    new Promise<void>((resolve) =>
+      window.requestAnimationFrame(() => window.setTimeout(resolve, 16))
+    )
+
   const handleCameraCapture = async (rawDataUrl: string) => {
     setIsImporting(true)
+    setView({ mode: 'workspace' })
+    await yieldForPaint()
     try {
       await waitAiBrief(4500)
       const img = await loadImage(rawDataUrl)
@@ -119,7 +128,7 @@ export default function App() {
         quad,
         'magic',
         0,
-        1850
+        1600
       )
       const newPage: ScannedPage = {
         id: crypto.randomUUID(),
@@ -131,13 +140,12 @@ export default function App() {
         createdAt: Date.now(),
       }
       setPages((prev) => [...prev, newPage])
-      setView({ mode: 'workspace' })
       showToast(
         engine === 'ai'
-          ? 'AI DocAligner đã tự động bắt 4 góc A4 & làm nét rõ chữ!'
+          ? 'AI đã tự động cắt A4 & làm nét xong!'
           : detected
-            ? 'Đã tự động nhận diện khung giấy A4 & làm nét rõ chữ!'
-            : 'Đã cắt & làm nét trang tài liệu! Bấm "Sửa" nếu muốn căn lại 4 góc.',
+            ? 'Đã tự động cắt A4 & làm nét xong!'
+            : 'Đã xử lý xong — bấm "Sửa" nếu cần căn lại góc.',
         'success'
       )
     } catch {
@@ -155,12 +163,13 @@ export default function App() {
     }
 
     setIsImporting(true)
+    setView({ mode: 'workspace' })
+    await yieldForPaint()
     try {
       await waitAiBrief(4500)
-      // Auto-crop & sharpen all selected images immediately (user can still tap "Sửa" to fine-tune)
       const added: ScannedPage[] = []
       for (const file of files) {
-        const normalized = await normalizeSourceImage(file, 2200)
+        const normalized = await normalizeSourceImage(file, 1800)
         const img = await loadImage(normalized)
         const { quad } = await detectDocumentQuadBestAsync(img)
         const processedUrl = await renderProcessedPage(
@@ -168,7 +177,7 @@ export default function App() {
           quad,
           'magic',
           0,
-          1850
+          1600
         )
         added.push({
           id: crypto.randomUUID(),
@@ -392,9 +401,14 @@ export default function App() {
       )}
 
       {toast && (
-        <div className={`toast-banner ${toast.tone}`} role="status">
+        <button
+          type="button"
+          className={`toast-banner ${toast.tone}`}
+          role="status"
+          onClick={() => setToast(null)}
+        >
           {toast.message}
-        </div>
+        </button>
       )}
     </>
   )
