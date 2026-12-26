@@ -239,7 +239,7 @@ export function CameraView({
           pCtx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, pw, ph)
           const res = await detectA4QuadWithAI(probeCanvas, {
             trimInset: 0,
-            minConfidence: 0.45,
+            minConfidence: 0.3,
             skipIfBusy: true,
           })
 
@@ -252,7 +252,7 @@ export function CameraView({
             prevQuadRef.current = smoothed
             setLiveQuad(smoothed)
 
-            if (autoCapture && delta < 0.025 && res.confidence >= 0.5) {
+            if (autoCapture && delta < 0.028 && res.confidence >= 0.35) {
               steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
               setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
               if (steadyRef.current >= STEADY_FRAMES_NEEDED) {

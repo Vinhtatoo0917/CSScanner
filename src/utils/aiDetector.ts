@@ -9,6 +9,7 @@ let activeModel: AiModelName = 'fastvit'
 let scanner: Quadscan | null = null
 let initPromise: Promise<boolean> | null = null
 let isScanning = false
+let activeScanPromise: Promise<void> = Promise.resolve()
 const listeners = new Set<(next: AiStatus, model: AiModelName) => void>()
 
 function setStatus(next: AiStatus, model: AiModelName = activeModel) {
@@ -103,11 +104,24 @@ export async function detectA4QuadWithAI(
     source instanceof HTMLImageElement ? source.naturalHeight : source.height
   if (w < 32 || h < 32) return null
 
+  // Serialize ONNX InferenceSession calls so capture NEVER collides with live preview ("Session already started")
+  let releaseLock!: () => void
+  const prevLock = activeScanPromise
+  activeScanPromise = new Promise<void>((resolve) => {
+    releaseLock = resolve
+  })
+
+  await prevLock
+  if (!isAiReady() || !scanner) {
+    releaseLock()
+    return null
+  }
+
   isScanning = true
   try {
     const result = await scanner.scan(source, {
       mode: 'detect',
-      minDetectionConfidence: options?.minConfidence ?? 0.3,
+      minDetectionConfidence: options?.minConfidence ?? 0.25,
     })
 
     if (!result.success || !result.corners) {
@@ -150,5 +164,6 @@ export async function detectA4QuadWithAI(
     return null
   } finally {
     isScanning = false
+    releaseLock()
   }
 }

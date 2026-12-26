@@ -1,4 +1,4 @@
-const CACHE_NAME = 'csscanner-pwa-v2.3.0'
+const CACHE_NAME = 'csscanner-pwa-v2.3.1'
 
 self.addEventListener('install', () => {
   self.skipWaiting()
