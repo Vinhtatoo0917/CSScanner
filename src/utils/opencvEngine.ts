@@ -636,101 +636,87 @@ function extractBestPaperQuad(
 }
 
 /**
- * Builds a 1-channel Paper-Similarity binary mask using the sampled paper RGB
- * from the center of the image. Combines luminance drop + warm/cool chroma
- * difference (|R-B| and |G-B|) so white A4 paper separates cleanly even from
- * light beige/tan textured desks!
+ * Builds a 1-channel Paper-Similarity binary mask using ONLY the paper's own
+ * color & variance sampled from the center of the image.
+ * Immune to dark shadows outside the paper (unlike global Otsu, which gets
+ * pulled up by black shadows and accidentally merges bright beige desks!).
  */
 function buildPaperColorMask(
   imgData: Uint8ClampedArray,
   w: number,
   h: number
 ): Uint8Array {
-  // Sample 85th-percentile R, G, B from center 34% (ignores dark text, captures true paper white)
-  const histR = new Uint32Array(256)
-  const histG = new Uint32Array(256)
-  const histB = new Uint32Array(256)
-  let count = 0
-  const x0 = Math.floor(w * 0.33)
-  const x1 = Math.floor(w * 0.67)
-  const y0 = Math.floor(h * 0.33)
-  const y1 = Math.floor(h * 0.67)
+  const x0 = Math.floor(w * 0.32)
+  const x1 = Math.floor(w * 0.68)
+  const y0 = Math.floor(h * 0.32)
+  const y1 = Math.floor(h * 0.68)
 
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
+  // Step 1: Collect center pixels and keep only the brightest 45% (pure paper, excludes dark text)
+  const centerLums: number[] = []
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
       const p = (y * w + x) * 4
-      histR[imgData[p]]++
-      histG[imgData[p + 1]]++
-      histB[imgData[p + 2]]++
-      count++
+      centerLums.push((77 * imgData[p] + 150 * imgData[p + 1] + 29 * imgData[p + 2]) >> 8)
+    }
+  }
+  centerLums.sort((a, b) => a - b)
+  const brightCutoff = centerLums[Math.floor(centerLums.length * 0.55)] ?? 180
+
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  let paperCount = 0
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
+      const p = (y * w + x) * 4
+      const lum = (77 * imgData[p] + 150 * imgData[p + 1] + 29 * imgData[p + 2]) >> 8
+      if (lum >= brightCutoff) {
+        sumR += imgData[p]
+        sumG += imgData[p + 1]
+        sumB += imgData[p + 2]
+        paperCount++
+      }
     }
   }
 
-  const pct85 = (hist: Uint32Array) => {
-    let acc = 0
-    const target = count * 0.85
-    for (let v = 0; v < 256; v++) {
-      acc += hist[v]
-      if (acc >= target) return v
-    }
-    return 225
-  }
-
-  const pR = pct85(histR)
-  const pG = pct85(histG)
-  const pB = pct85(histB)
-  const pLum = (77 * pR + 150 * pG + 29 * pB) >> 8
+  const pR = paperCount > 0 ? sumR / paperCount : 230
+  const pG = paperCount > 0 ? sumG / paperCount : 230
+  const pB = paperCount > 0 ? sumB / paperCount : 230
+  const pLum = 0.299 * pR + 0.587 * pG + 0.114 * pB
   const pRB = pR - pB
   const pGB = pG - pB
 
-  // Compute combined paper distance score (0 = exact paper white, 255 = definitely desk/background)
-  const total = w * h
-  const distArr = new Uint8Array(total)
-  const distHist = new Uint32Array(256)
-
-  for (let i = 0, p = 0; i < total; i++, p += 4) {
-    const r = imgData[p]
-    const g = imgData[p + 1]
-    const b = imgData[p + 2]
-    const lum = (77 * r + 150 * g + 29 * b) >> 8
-
-    // Luminance drop below paper (brighter than paper has 0 drop)
-    const lumDrop = pLum > lum ? pLum - lum : 0
-    // Chroma shift from neutral paper white (heavily penalizes beige/yellow/wood/colored desks!)
+  const pixelScore = (r: number, g: number, b: number): number => {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b
+    const lumDrop = pLum > lum ? (pLum - lum) * 0.72 : 0
+    // Strong chroma penalty separates neutral white paper from warm beige/tan/wood desks!
     const chromaShift =
-      Math.abs(r - b - pRB) * 1.45 + Math.abs(g - b - pGB) * 0.85
-
-    const score = Math.min(255, Math.round(lumDrop * 0.75 + chromaShift))
-    distArr[i] = score
-    distHist[score]++
+      Math.abs(r - b - pRB) * 1.9 + Math.abs(g - b - pGB) * 1.05
+    return lumDrop + chromaShift
   }
 
-  // Otsu threshold on distance score (clamped to sane paper tolerance [18..58])
-  let sum = 0
-  for (let t = 0; t < 256; t++) sum += t * distHist[t]
-  let sumB = 0
-  let wB = 0
-  let maxVar = 0
-  let otsu = 34
-  for (let t = 0; t < 256; t++) {
-    wB += distHist[t]
-    if (wB === 0) continue
-    const wF = total - wB
-    if (wF === 0) break
-    sumB += t * distHist[t]
-    const mB = sumB / wB
-    const mF = (sum - sumB) / wF
-    const between = wB * wF * (mB - mF) * (mB - mF)
-    if (between > maxVar) {
-      maxVar = between
-      otsu = t
+  // Step 2: Measure natural color spread of the paper itself (90th percentile among bright center pixels)
+  const paperScores: number[] = []
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
+      const p = (y * w + x) * 4
+      const lum = (77 * imgData[p] + 150 * imgData[p + 1] + 29 * imgData[p + 2]) >> 8
+      if (lum >= brightCutoff) {
+        paperScores.push(pixelScore(imgData[p], imgData[p + 1], imgData[p + 2]))
+      }
     }
   }
+  paperScores.sort((a, b) => a - b)
+  const paperP90 = paperScores[Math.floor(paperScores.length * 0.9)] ?? 8
 
-  const thresh = Math.max(20, Math.min(55, otsu))
+  // Tight adaptive threshold anchored ONLY to the paper's own uniformity (14..26)
+  const thresh = Math.max(14, Math.min(26, paperP90 + 9))
+
+  const total = w * h
   const mask = new Uint8Array(total)
-  for (let i = 0; i < total; i++) {
-    mask[i] = distArr[i] <= thresh ? 255 : 0
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    const s = pixelScore(imgData[p], imgData[p + 1], imgData[p + 2])
+    mask[i] = s <= thresh ? 255 : 0
   }
   return mask
 }
@@ -772,7 +758,7 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   const closedEdges = new cv.Mat()
   const invEdges = new cv.Mat()
   const dilatedEdges = new cv.Mat()
-  const bigCloseKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(19, 19))
+  const bigCloseKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(23, 23))
   const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13))
   const bridgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9))
   const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9))
