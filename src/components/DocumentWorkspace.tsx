@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import type { PageSizeOption, ScannedPage } from '../types'
+import type { AiStatus } from '../utils/aiDetector'
 import type { OpenCvStatus } from '../utils/opencvEngine'
 
 interface DocumentWorkspaceProps {
@@ -22,6 +23,7 @@ interface DocumentWorkspaceProps {
   pageSize: PageSizeOption
   isExporting: boolean
   canNativeShare: boolean
+  aiStatus: AiStatus
   openCvStatus: OpenCvStatus
   onChangeDocName: (name: string) => void
   onChangePageSize: (size: PageSizeOption) => void
@@ -49,6 +51,7 @@ export function DocumentWorkspace({
   pageSize,
   isExporting,
   canNativeShare,
+  aiStatus,
   openCvStatus,
   onChangeDocName,
   onChangePageSize,
@@ -83,14 +86,16 @@ export function DocumentWorkspace({
                   v{__APP_VERSION__}
                 </span>
                 <span
-                  className={`cv-badge ${openCvStatus}`}
-                  title="Bộ máy nhận diện viền giấy A4 OpenCV.js"
+                  className={`ai-badge ${aiStatus}`}
+                  title="Mô hình AI DocAligner nhận diện 4 góc tài liệu"
                 >
-                  {openCvStatus === 'ready'
-                    ? 'OpenCV'
-                    : openCvStatus === 'loading'
-                      ? 'Đang tải OpenCV...'
-                      : 'Chế độ nhẹ'}
+                  {aiStatus === 'ready'
+                    ? 'AI DocAligner'
+                    : aiStatus === 'loading'
+                      ? 'Đang tải AI...'
+                      : openCvStatus === 'ready'
+                        ? 'OpenCV'
+                        : 'Chế độ nhẹ'}
                 </span>
               </div>
               <span>Quét tài liệu &amp; Xuất PDF • {__BUILD_TIME__}</span>

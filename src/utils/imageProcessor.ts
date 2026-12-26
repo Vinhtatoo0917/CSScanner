@@ -1,4 +1,5 @@
 import type { FilterType, Point, Quad, RotationDegrees } from '../types'
+import { detectA4QuadWithAI } from './aiDetector'
 import {
   applyBwAdaptiveWithOpenCV,
   detectA4QuadWithOpenCV,
@@ -22,6 +23,7 @@ export const DEFAULT_INSET_QUAD: Quad = [
 export interface QuadDetectionResult {
   quad: Quad
   detected: boolean
+  engine?: 'ai' | 'opencv' | 'fallback'
 }
 
 export function loadImage(src: string): Promise<HTMLImageElement> {
@@ -430,10 +432,10 @@ function detectQuadFromImageData(
 export function detectDocumentQuadWithConfidence(
   img: HTMLImageElement
 ): QuadDetectionResult {
-  // Primary: OpenCV.js WASM (Morphological Close + Canny + findContours + approxPolyDP)
+  // Primary sync: OpenCV.js WASM
   const cvQuad = detectA4QuadWithOpenCV(img)
   if (cvQuad) {
-    return { quad: cvQuad, detected: true }
+    return { quad: cvQuad, detected: true, engine: 'opencv' }
   }
 
   // Fallback: Built-in JS Sobel + Convex Hull detector
@@ -446,11 +448,27 @@ export function detectDocumentQuadWithConfidence(
   canvas.width = w
   canvas.height = h
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx) return { quad: DEFAULT_INSET_QUAD, detected: false }
+  if (!ctx) return { quad: DEFAULT_INSET_QUAD, detected: false, engine: 'fallback' }
 
   ctx.drawImage(img, 0, 0, w, h)
   const { data } = ctx.getImageData(0, 0, w, h)
-  return detectQuadFromImageData(data, w, h)
+  return { ...detectQuadFromImageData(data, w, h), engine: 'fallback' }
+}
+
+/**
+ * Best-available async document 4-corner detector:
+ * 1) AI DocAligner neural network (ONNX Runtime Web) — handles tilted shots, beige desks, shadows
+ * 2) OpenCV.js WASM fallback
+ * 3) Built-in JS fallback
+ */
+export async function detectDocumentQuadBestAsync(
+  img: HTMLImageElement
+): Promise<QuadDetectionResult> {
+  const aiRes = await detectA4QuadWithAI(img)
+  if (aiRes) {
+    return { quad: aiRes.quad, detected: true, engine: 'ai' }
+  }
+  return detectDocumentQuadWithConfidence(img)
 }
 
 export function detectDocumentQuad(img: HTMLImageElement): Quad {

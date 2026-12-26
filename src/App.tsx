@@ -10,7 +10,13 @@ import type {
   ScannedPage,
 } from './types'
 import {
-  detectDocumentQuadWithConfidence,
+  initAiDetector,
+  subscribeAiStatus,
+  waitAiBrief,
+  type AiStatus,
+} from './utils/aiDetector'
+import {
+  detectDocumentQuadBestAsync,
   loadImage,
   normalizeSourceImage,
   renderProcessedPage,
@@ -18,7 +24,6 @@ import {
 import {
   initOpenCv,
   subscribeOpenCvStatus,
-  waitOpenCvBrief,
   type OpenCvStatus,
 } from './utils/opencvEngine'
 import {
@@ -58,12 +63,18 @@ export default function App() {
   const [isImporting, setIsImporting] = useState(false)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [canNativeShare] = useState<boolean>(() => canShareFiles())
+  const [aiStatus, setAiStatus] = useState<AiStatus>('idle')
   const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('idle')
 
   useEffect(() => {
-    const unsub = subscribeOpenCvStatus(setOpenCvStatus)
+    const unsubAi = subscribeAiStatus(setAiStatus)
+    const unsubCv = subscribeOpenCvStatus(setOpenCvStatus)
+    void initAiDetector()
     void initOpenCv()
-    return unsub
+    return () => {
+      unsubAi()
+      unsubCv()
+    }
   }, [])
 
   const showToast = (message: string, tone: ToastState['tone'] = 'info') => {
@@ -95,9 +106,9 @@ export default function App() {
   const handleCameraCapture = async (rawDataUrl: string) => {
     setIsImporting(true)
     try {
-      await waitOpenCvBrief(2500)
+      await waitAiBrief(4500)
       const img = await loadImage(rawDataUrl)
-      const { quad, detected } = detectDocumentQuadWithConfidence(img)
+      const { quad, detected, engine } = await detectDocumentQuadBestAsync(img)
       const processedUrl = await renderProcessedPage(
         rawDataUrl,
         quad,
@@ -117,9 +128,11 @@ export default function App() {
       setPages((prev) => [...prev, newPage])
       setView({ mode: 'workspace' })
       showToast(
-        detected
-          ? 'Đã tự động nhận diện vừa khung giấy A4 & làm nét rõ chữ!'
-          : 'Đã cắt & làm nét trang tài liệu! Bấm "Sửa" nếu muốn căn lại 4 góc.',
+        engine === 'ai'
+          ? 'AI DocAligner đã tự động bắt 4 góc A4 & làm nét rõ chữ!'
+          : detected
+            ? 'Đã tự động nhận diện khung giấy A4 & làm nét rõ chữ!'
+            : 'Đã cắt & làm nét trang tài liệu! Bấm "Sửa" nếu muốn căn lại 4 góc.',
         'success'
       )
     } catch {
@@ -138,13 +151,13 @@ export default function App() {
 
     setIsImporting(true)
     try {
-      await waitOpenCvBrief(2500)
+      await waitAiBrief(4500)
       // Auto-crop & sharpen all selected images immediately (user can still tap "Sửa" to fine-tune)
       const added: ScannedPage[] = []
       for (const file of files) {
         const normalized = await normalizeSourceImage(file, 2200)
         const img = await loadImage(normalized)
-        const { quad } = detectDocumentQuadWithConfidence(img)
+        const { quad } = await detectDocumentQuadBestAsync(img)
         const processedUrl = await renderProcessedPage(
           normalized,
           quad,
@@ -338,6 +351,7 @@ export default function App() {
           pageSize={pageSize}
           isExporting={isExporting}
           canNativeShare={canNativeShare}
+          aiStatus={aiStatus}
           openCvStatus={openCvStatus}
           onChangeDocName={setDocName}
           onChangePageSize={setPageSize}

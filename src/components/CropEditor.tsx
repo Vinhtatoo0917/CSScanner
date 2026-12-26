@@ -11,7 +11,7 @@ import {
 import type { FilterType, Quad, RotationDegrees } from '../types'
 import {
   FULL_QUAD,
-  detectDocumentQuad,
+  detectDocumentQuadBestAsync,
   loadImage,
   renderProcessedPage,
 } from '../utils/imageProcessor'
@@ -74,12 +74,12 @@ export function CropEditor({
   // Auto-detect quad on new scans
   useEffect(() => {
     let cancelled = false
-    loadImage(originalUrl).then((img) => {
+    loadImage(originalUrl).then(async (img) => {
       if (cancelled) return
       setImgDimensions({ w: img.naturalWidth, h: img.naturalHeight })
       if (!initialQuad) {
-        const detected = detectDocumentQuad(img)
-        setQuad(detected)
+        const { quad: detected } = await detectDocumentQuadBestAsync(img)
+        if (!cancelled) setQuad(detected)
       }
     })
     return () => {
@@ -208,7 +208,8 @@ export function CropEditor({
 
   const handleAutoDetect = async () => {
     const img = await loadImage(originalUrl)
-    setQuad(detectDocumentQuad(img))
+    const { quad: detected } = await detectDocumentQuadBestAsync(img)
+    setQuad(detected)
   }
 
   const handleSave = async () => {
