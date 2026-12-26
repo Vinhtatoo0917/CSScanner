@@ -147,9 +147,9 @@ export function CameraView({
     setShutterFlash(true)
     setTimeout(() => setShutterFlash(false), 140)
 
-    // Capture full visible frame (capped at 1600px) so post-capture A4 detector sees all 4 corners cleanly
+    // Capture full visible frame (up to 2200px) so small A4 text stays razor-sharp
     const roi = getVisibleVideoRoi(video)
-    const maxDim = 1600
+    const maxDim = 2200
     const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(100, Math.round(roi.sw * downscale))

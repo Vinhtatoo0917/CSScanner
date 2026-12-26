@@ -16,6 +16,7 @@ interface CvRuntime {
   MORPH_OPEN: number
   MORPH_RECT: number
   RETR_EXTERNAL: number
+  RETR_LIST: number
   CHAIN_APPROX_SIMPLE: number
   THRESH_BINARY: number
   THRESH_OTSU: number
@@ -25,9 +26,20 @@ interface CvRuntime {
   imread: (el: HTMLCanvasElement | HTMLImageElement) => any
   imshow: (el: HTMLCanvasElement, mat: any) => void
   matFromArray: (rows: number, cols: number, type: number, arr: number[] | Uint8Array) => any
+  split: (src: any, mv: any) => void
+  bitwise_or: (src1: any, src2: any, dst: any) => void
   cvtColor: (src: any, dst: any, code: number) => void
   GaussianBlur: (src: any, dst: any, ksize: any, sigmaX: number) => void
   Canny: (src: any, dst: any, t1: number, t2: number) => void
+  HoughLinesP: (
+    image: any,
+    lines: any,
+    rho: number,
+    theta: number,
+    threshold: number,
+    minLineLength: number,
+    maxLineGap: number
+  ) => void
   getStructuringElement: (shape: number, ksize: any) => any
   morphologyEx: (src: any, dst: any, op: number, kernel: any) => void
   dilate: (src: any, dst: any, kernel: any) => void
@@ -173,7 +185,6 @@ export function initOpenCv(): Promise<boolean> {
   return loadPromise
 }
 
-/** Waits briefly for OpenCV if it is currently finishing download */
 export async function waitOpenCvBrief(maxMs = 2500): Promise<boolean> {
   if (isOpenCvReady()) return true
   if (status === 'failed') return false
@@ -185,7 +196,7 @@ export async function waitOpenCvBrief(maxMs = 2500): Promise<boolean> {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Geometry helpers: Convex Hull & Max-Area 4-Corner Fitting                 */
+/*  Geometry helpers                                                          */
 /* -------------------------------------------------------------------------- */
 
 function cross(o: Point, a: Point, b: Point): number {
@@ -303,7 +314,7 @@ function fitMaxQuadOnHull(hull: Point[]): Quad | null {
   return orderQuadClockwise(idx.map((i) => hull[i]))
 }
 
-function trimQuadSlightly(q: Quad, inset = 0.012): Quad {
+function trimQuadSlightly(q: Quad, inset = 0.01): Quad {
   const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4
   const cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4
   return [
@@ -314,17 +325,161 @@ function trimQuadSlightly(q: Quad, inset = 0.012): Quad {
   ]
 }
 
+/** Rejects false-positive quads that simply hug the entire outer camera frame */
+function isFullScreenFrame(q: Quad): boolean {
+  const eps = 0.018
+  let borderCorners = 0
+  for (const p of q) {
+    if (p.x <= eps || p.x >= 1 - eps || p.y <= eps || p.y >= 1 - eps) {
+      borderCorners++
+    }
+  }
+  const area = quadArea(q)
+  return borderCorners >= 3 && area > 0.87
+}
+
+interface LineSeg {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  len: number
+}
+
+function intersectLines(a: LineSeg, b: LineSeg): Point | null {
+  const denom = (a.x1 - a.x2) * (b.y1 - b.y2) - (a.y1 - a.y2) * (b.x1 - b.x2)
+  if (Math.abs(denom) < 1e-6) return null
+  const t1 = a.x1 * a.y2 - a.y1 * a.x2
+  const t2 = b.x1 * b.y2 - b.y1 * b.x2
+  const px = (t1 * (b.x1 - b.x2) - (a.x1 - a.x2) * t2) / denom
+  const py = (t1 * (b.y1 - b.y2) - (a.y1 - a.y2) * t2) / denom
+  return { x: px, y: py }
+}
+
 /**
- * Extracts the best 4-corner paper quadrilateral from a binary mask or edge map.
- * Uses BOTH approxPolyDP (exact 4 vertices) AND convex-hull max-quad fitting so
- * slight shadows, fingers, or curled corners never break A4 detection!
+ * Finds the 4 dominant straight edges (Top, Bottom, Left, Right) from RGB Canny edges
+ * using OpenCV HoughLinesP and intersects them to obtain razor-sharp A4 corners!
+ * Works even on yellow wooden desks or when a white object sits next to the paper.
  */
+function detectQuadViaHoughLines(
+  cv: CvRuntime,
+  edgesMat: ReturnType<CvRuntime['imread']>,
+  w: number,
+  h: number
+): Quad | null {
+  const lines = new cv.Mat()
+  try {
+    const minLen = Math.round(Math.min(w, h) * 0.2)
+    const maxGap = Math.round(Math.min(w, h) * 0.08)
+    cv.HoughLinesP(edgesMat, lines, 1, Math.PI / 180, 38, minLen, maxGap)
+
+    const topCands: LineSeg[] = []
+    const bottomCands: LineSeg[] = []
+    const leftCands: LineSeg[] = []
+    const rightCands: LineSeg[] = []
+
+    const margin = 0.012
+    for (let i = 0; i < lines.rows; i++) {
+      const x1 = lines.data32S[i * 4] / w
+      const y1 = lines.data32S[i * 4 + 1] / h
+      const x2 = lines.data32S[i * 4 + 2] / w
+      const y2 = lines.data32S[i * 4 + 3] / h
+
+      // Ignore lines glued right to the outer 1.2% camera frame border
+      if (
+        (x1 < margin && x2 < margin) ||
+        (x1 > 1 - margin && x2 > 1 - margin) ||
+        (y1 < margin && y2 < margin) ||
+        (y1 > 1 - margin && y2 > 1 - margin)
+      ) {
+        continue
+      }
+
+      const dx = x2 - x1
+      const dy = y2 - y1
+      const len = Math.hypot(dx, dy)
+      const angleDeg = Math.abs((Math.atan2(dy, dx) * 180) / Math.PI)
+      const mx = (x1 + x2) / 2
+      const my = (y1 + y2) / 2
+
+      const seg: LineSeg = { x1, y1, x2, y2, len }
+
+      // Nearly horizontal (within 22 deg of horizontal)
+      if (angleDeg <= 22 || angleDeg >= 158) {
+        if (my < 0.36) topCands.push(seg)
+        else if (my > 0.64) bottomCands.push(seg)
+      }
+      // Nearly vertical (within 22 deg of vertical)
+      else if (angleDeg >= 68 && angleDeg <= 112) {
+        if (mx < 0.38) leftCands.push(seg)
+        else if (mx > 0.62) rightCands.push(seg)
+      }
+    }
+
+    // Score each candidate: prefer long straight edges closer to the outer paper boundary (not inner table rules)
+    const pickBest = (
+      arr: LineSeg[],
+      scoreFn: (s: LineSeg) => number
+    ): LineSeg | null => {
+      if (arr.length === 0) return null
+      return arr.reduce((best, cur) => (scoreFn(cur) > scoreFn(best) ? cur : best))
+    }
+
+    const topLine = pickBest(topCands, (s) => s.len * (1.25 - (s.y1 + s.y2) / 2))
+    const bottomLine =
+      pickBest(bottomCands, (s) => s.len * (0.25 + (s.y1 + s.y2) / 2)) ??
+      // If paper reaches bottom edge cleanly, allow bottom border fallback ONLY if top + left + right are strong
+      (topLine && leftCands.length > 0 && rightCands.length > 0
+        ? { x1: 0, y1: 0.99, x2: 1, y2: 0.99, len: 1 }
+        : null)
+    const leftLine = pickBest(leftCands, (s) => s.len * (1.25 - (s.x1 + s.x2) / 2))
+    const rightLine = pickBest(rightCands, (s) => s.len * (0.25 + (s.x1 + s.x2) / 2))
+
+    if (!topLine || !bottomLine || !leftLine || !rightLine) {
+      return null
+    }
+
+    const tl = intersectLines(topLine, leftLine)
+    const tr = intersectLines(topLine, rightLine)
+    const br = intersectLines(bottomLine, rightLine)
+    const bl = intersectLines(bottomLine, leftLine)
+
+    if (!tl || !tr || !br || !bl) return null
+
+    const clamp = (p: Point): Point => ({
+      x: Math.max(0, Math.min(1, p.x)),
+      y: Math.max(0, Math.min(1, p.y)),
+    })
+
+    const quad: Quad = [clamp(tl), clamp(tr), clamp(br), clamp(bl)]
+    const area = quadArea(quad)
+    const topW = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y)
+    const leftH = Math.hypot(quad[3].x - quad[0].x, quad[3].y - quad[0].y)
+
+    if (
+      area < 0.2 ||
+      area > 0.93 ||
+      topW < 0.3 ||
+      leftH < 0.3 ||
+      isFullScreenFrame(quad)
+    ) {
+      return null
+    }
+
+    return trimQuadSlightly(quad, 0.008)
+  } catch {
+    return null
+  } finally {
+    lines.delete()
+  }
+}
+
 function extractBestPaperQuad(
   cv: CvRuntime,
   binaryMat: ReturnType<CvRuntime['imread']>,
   w: number,
   h: number,
-  requireCenterCoverage: boolean
+  useListMode: boolean
 ): Quad | null {
   const contours = new cv.MatVector()
   const hierarchy = new cv.Mat()
@@ -335,7 +490,7 @@ function extractBestPaperQuad(
       binaryMat,
       contours,
       hierarchy,
-      cv.RETR_EXTERNAL,
+      useListMode ? cv.RETR_LIST : cv.RETR_EXTERNAL,
       cv.CHAIN_APPROX_SIMPLE
     )
 
@@ -346,7 +501,7 @@ function extractBestPaperQuad(
       const rect = cv.boundingRect(cnt)
       cnt.delete()
 
-      if (area < totalArea * 0.12 || area > totalArea * 0.96) continue
+      if (area < totalArea * 0.16 || area > totalArea * 0.89) continue
 
       const coversCenter =
         rect.x <= w * 0.52 &&
@@ -354,20 +509,15 @@ function extractBestPaperQuad(
         rect.y <= h * 0.52 &&
         rect.y + rect.height >= h * 0.48
 
-      if (requireCenterCoverage && !coversCenter) continue
+      if (!coversCenter) continue
       candidates.push({ idx: i, area, coversCenter })
     }
 
-    // Prefer contours covering the center, then largest area
-    candidates.sort((a, b) => {
-      if (a.coversCenter !== b.coversCenter) return a.coversCenter ? -1 : 1
-      return b.area - a.area
-    })
+    candidates.sort((a, b) => b.area - a.area)
 
-    for (const c of candidates.slice(0, 5)) {
+    for (const c of candidates.slice(0, 6)) {
       const cnt = contours.get(c.idx)
       try {
-        // 1) Try exact 4-point polygon approximation first
         const peri = cv.arcLength(cnt, true)
         for (const epsFactor of [0.02, 0.03, 0.04]) {
           const approx = new cv.Mat()
@@ -382,9 +532,10 @@ function extractBestPaperQuad(
                 })
               }
               const ordered = orderQuadClockwise(pts)
+              if (isFullScreenFrame(ordered)) continue
               const topW = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
               const leftH = Math.hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
-              if (topW > 0.22 && leftH > 0.22) {
+              if (topW > 0.25 && leftH > 0.25) {
                 return trimQuadSlightly(ordered, 0.01)
               }
             }
@@ -393,10 +544,9 @@ function extractBestPaperQuad(
           }
         }
 
-        // 2) Fallback: Convex Hull + Max-Area 4-Corner Fit (handles curled corners / fingers!)
         const rawPts: Point[] = []
         const numPts = cnt.rows
-        const step = Math.max(1, Math.floor(numPts / 200))
+        const step = Math.max(1, Math.floor(numPts / 180))
         for (let j = 0; j < numPts; j += step) {
           rawPts.push({
             x: Math.max(0, Math.min(1, cnt.data32S[j * 2] / w)),
@@ -406,13 +556,12 @@ function extractBestPaperQuad(
 
         const hull = convexHull(rawPts)
         const fitted = fitMaxQuadOnHull(hull)
-        if (fitted) {
+        if (fitted && !isFullScreenFrame(fitted)) {
           const qArea = quadArea(fitted)
           const fillRatio = (c.area / totalArea) / Math.max(0.001, qArea)
           const topW = Math.hypot(fitted[1].x - fitted[0].x, fitted[1].y - fitted[0].y)
           const leftH = Math.hypot(fitted[3].x - fitted[0].x, fitted[3].y - fitted[0].y)
-          // Must fill at least 70% of its fitted quad to confirm it's a rectangular paper sheet
-          if (fillRatio >= 0.7 && qArea >= 0.14 && topW > 0.22 && leftH > 0.22) {
+          if (fillRatio >= 0.74 && qArea >= 0.16 && topW > 0.25 && leftH > 0.25) {
             return trimQuadSlightly(fitted, 0.012)
           }
         }
@@ -429,16 +578,16 @@ function extractBestPaperQuad(
 }
 
 /**
- * Multi-pass OpenCV.js WASM A4 Paper Detector:
- * Pass 1: Paper-Whiteness channel (0.25*maxRGB + 0.75*minRGB) + Otsu + Morphology -> cleanly separates white A4 paper from wooden, colored, or dark tables!
- * Pass 2: Grayscale Morphological Close + Canny Edge Detection (handles light/white tables).
- * Pass 3: Grayscale Otsu fallback.
+ * Multi-pass OpenCV.js WASM A4 Detector:
+ * Pass 1: 3-Channel RGB Morphological Close + Canny + RETR_LIST contour (catches white paper vs yellow wood via Blue channel!).
+ * Pass 2: HoughLinesP 4-Edge Line Intersector on RGB Canny edges (catches exact 4 straight sides even if a corner has a shadow gap or white surface nearby!).
+ * Pass 3: Paper-Whiteness Otsu segmentation (fallback for dark desks, strictly rejecting full-screen false positives).
  */
 export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   if (!isOpenCvReady() || !window.cv) return null
   const cv = window.cv
 
-  const maxSide = 440
+  const maxSide = 460
   const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
   const w = Math.max(64, Math.round(img.naturalWidth * scale))
   const h = Math.max(64, Math.round(img.naturalHeight * scale))
@@ -450,77 +599,88 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   if (!ctx) return null
   ctx.drawImage(img, 0, 0, w, h)
 
-  // Compute Paper-Whiteness channel: high for white/neutral paper, low for wood/colored/dark surfaces
-  const imgData = ctx.getImageData(0, 0, w, h).data
-  const whiteness = new Uint8Array(w * h)
-  for (let i = 0, p = 0; i < whiteness.length; i++, p += 4) {
-    const r = imgData[p]
-    const g = imgData[p + 1]
-    const b = imgData[p + 2]
-    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
-    const minC = r < g ? (r < b ? r : b) : g < b ? g : b
-    whiteness[i] = (maxC * 0.25 + minC * 0.75) | 0
-  }
-
   const src = cv.imread(canvas)
-  const whiteMat = cv.matFromArray(h, w, cv.CV_8UC1, whiteness)
-  const gray = new cv.Mat()
-  const closed = new cv.Mat()
-  const blurred = new cv.Mat()
-  const bin = new cv.Mat()
-  const edges = new cv.Mat()
-  const dilated = new cv.Mat()
+  const channels = new cv.MatVector()
+  const chClosed = new cv.Mat()
+  const chBlur = new cv.Mat()
+  const chEdge = new cv.Mat()
+  const combinedEdges = cv.Mat.zeros(h, w, cv.CV_8UC1)
+  const dilatedEdges = new cv.Mat()
   const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13))
   const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7))
   const edgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5))
 
+  let whiteMat: ReturnType<CvRuntime['matFromArray']> | null = null
+  const bin = new cv.Mat()
+
   try {
-    // Pass 1: Whiteness segmentation (best for white A4 on wooden, dark, or colored desks)
-    cv.morphologyEx(whiteMat, closed, cv.MORPH_CLOSE, closeKernel)
-    cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0)
-    cv.threshold(blurred, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+    // Build 3-channel RGB Canny edge map (white paper vs yellow wood shows strong edge in Blue channel!)
+    cv.split(src, channels)
+    for (let c = 0; c < 3; c++) {
+      const ch = channels.get(c)
+      try {
+        cv.morphologyEx(ch, chClosed, cv.MORPH_CLOSE, closeKernel)
+        cv.GaussianBlur(chClosed, chBlur, new cv.Size(5, 5), 0)
+        cv.Canny(chBlur, chEdge, 28, 88)
+        cv.bitwise_or(combinedEdges, chEdge, combinedEdges)
+      } finally {
+        ch.delete()
+      }
+    }
+
+    cv.dilate(combinedEdges, dilatedEdges, edgeKernel)
+
+    // Pass 1: Closed contour from RGB Canny edges (RETR_LIST finds paper even inside outer frame)
+    const rgbContourQuad = extractBestPaperQuad(cv, dilatedEdges, w, h, true)
+    if (rgbContourQuad) return rgbContourQuad
+
+    // Pass 2: HoughLinesP 4-edge line intersection (handles shadow gaps / adjacent white surfaces!)
+    const houghQuad = detectQuadViaHoughLines(cv, combinedEdges, w, h)
+    if (houghQuad) return houghQuad
+
+    // Pass 3: Paper-Whiteness Otsu fallback (for clean dark desks)
+    const imgData = ctx.getImageData(0, 0, w, h).data
+    const whiteness = new Uint8Array(w * h)
+    for (let i = 0, p = 0; i < whiteness.length; i++, p += 4) {
+      const r = imgData[p]
+      const g = imgData[p + 1]
+      const b = imgData[p + 2]
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b
+      whiteness[i] = (maxC * 0.2 + minC * 0.8) | 0
+    }
+    whiteMat = cv.matFromArray(h, w, cv.CV_8UC1, whiteness)
+    cv.morphologyEx(whiteMat, chClosed, cv.MORPH_CLOSE, closeKernel)
+    cv.GaussianBlur(chClosed, chBlur, new cv.Size(5, 5), 0)
+    cv.threshold(chBlur, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
     cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, closeKernel)
     cv.morphologyEx(bin, bin, cv.MORPH_OPEN, openKernel)
-    const whiteQuad = extractBestPaperQuad(cv, bin, w, h, true)
+    const whiteQuad = extractBestPaperQuad(cv, bin, w, h, false)
     if (whiteQuad) return whiteQuad
-
-    // Pass 2: Canny Edge Detection on closed grayscale (handles white paper on light gray/white desks)
-    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY)
-    cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, closeKernel)
-    cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0)
-    cv.Canny(blurred, edges, 30, 95)
-    cv.dilate(edges, dilated, edgeKernel)
-    const cannyQuad = extractBestPaperQuad(cv, dilated, w, h, true)
-    if (cannyQuad) return cannyQuad
-
-    // Pass 3: Soft Canny without center restriction
-    cv.Canny(blurred, edges, 18, 60)
-    cv.dilate(edges, dilated, edgeKernel)
-    const softQuad = extractBestPaperQuad(cv, dilated, w, h, false)
-    if (softQuad) return softQuad
 
     return null
   } catch {
     return null
   } finally {
     src.delete()
-    whiteMat.delete()
-    gray.delete()
-    closed.delete()
-    blurred.delete()
-    bin.delete()
-    edges.delete()
-    dilated.delete()
+    channels.delete()
+    chClosed.delete()
+    chBlur.delete()
+    chEdge.delete()
+    combinedEdges.delete()
+    dilatedEdges.delete()
     closeKernel.delete()
     openKernel.delete()
     edgeKernel.delete()
+    bin.delete()
+    if (whiteMat) whiteMat.delete()
   }
 }
 
 export function warpPerspectiveWithOpenCV(
   img: HTMLImageElement,
   quad: Quad,
-  maxOutputDim = 1500
+  maxOutputDim = 1850
 ): HTMLCanvasElement | null {
   if (!isOpenCvReady() || !window.cv) return null
   const cv = window.cv
@@ -548,7 +708,6 @@ export function warpPerspectiveWithOpenCV(
   let outW = Math.max(100, Math.round(Math.max(widthTop, widthBottom)))
   let outH = Math.max(100, Math.round(Math.max(heightLeft, heightRight)))
 
-  // Snap near-A4 detections cleanly to exact A4 proportions (1 : 1.414)
   const A4_RATIO = 1.4142
   const aspect = outH >= outW ? outH / outW : outW / outH
   if (Math.abs(aspect - A4_RATIO) < 0.25) {

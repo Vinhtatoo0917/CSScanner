@@ -103,7 +103,7 @@ export default function App() {
         quad,
         'magic',
         0,
-        1500
+        1850
       )
       const newPage: ScannedPage = {
         id: crypto.randomUUID(),
@@ -142,7 +142,7 @@ export default function App() {
       // Auto-crop & sharpen all selected images immediately (user can still tap "Sửa" to fine-tune)
       const added: ScannedPage[] = []
       for (const file of files) {
-        const normalized = await normalizeSourceImage(file, 1600)
+        const normalized = await normalizeSourceImage(file, 2200)
         const img = await loadImage(normalized)
         const { quad } = detectDocumentQuadWithConfidence(img)
         const processedUrl = await renderProcessedPage(
@@ -150,7 +150,7 @@ export default function App() {
           quad,
           'magic',
           0,
-          1500
+          1850
         )
         added.push({
           id: crypto.randomUUID(),

@@ -882,37 +882,35 @@ export function applyDocumentFilter(
     return out
   }
 
-  // 'magic': CamScanner Clear Scan (Magic Color)
-  // Divides each channel by local-max paper background -> removes shadows & yellow cast,
-  // snaps paper to pure #FFFFFF, deepens black/blue/red ink, then sharpens text!
+  // 'magic': CamScanner Clear Scan — pure #FFFFFF paper + deep, crisp, readable small text!
+  // Precomputed 256-entry document ink LUT:
+  //   - >= 234 snaps to pure white 255
+  //   - < 234 darkens smoothly via gamma 2.5 so thin 8pt text becomes crisp & legible (never bleached!)
+  const inkLut = new Uint8Array(256)
+  for (let v = 0; v < 256; v++) {
+    if (v >= 234) {
+      inkLut[v] = 255
+    } else {
+      const t = v / 234
+      inkLut[v] = Math.round(255 * Math.pow(t, 2.55))
+    }
+  }
+
   for (let i = 0, p = 0; i < total; i++, p += 4) {
     const bgR = bg[p] > 50 ? bg[p] : 50
     const bgG = bg[p + 1] > 50 ? bg[p + 1] : 50
     const bgB = bg[p + 2] > 50 ? bg[p + 2] : 50
 
-    // Normalized reflectance (255 = pure paper)
-    let r = (data[p] * 255) / bgR
-    let g = (data[p + 1] * 255) / bgG
-    let b = (data[p + 2] * 255) / bgB
+    const nr = Math.min(255, ((data[p] * 255) / bgR) | 0)
+    const ng = Math.min(255, ((data[p + 1] * 255) / bgG) | 0)
+    const nb = Math.min(255, ((data[p + 2] * 255) / bgB) | 0)
 
-    // Deepen ink & push near-white paper cleanly to #FFFFFF
-    r = (r - 224) * 1.48 + 255
-    g = (g - 224) * 1.48 + 255
-    b = (b - 224) * 1.48 + 255
-
-    // Additional ink richness for dark text
-    if (r < 175 && g < 175 && b < 175) {
-      r *= 0.84
-      g *= 0.84
-      b *= 0.84
-    }
-
-    data[p] = r < 0 ? 0 : r > 255 ? 255 : r | 0
-    data[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g | 0
-    data[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b | 0
+    data[p] = inkLut[nr]
+    data[p + 1] = inkLut[ng]
+    data[p + 2] = inkLut[nb]
   }
 
-  sharpenText(data, w, h, 0.6)
+  sharpenText(data, w, h, 0.55)
   ctx.putImageData(imgData, 0, 0)
   return out
 }
@@ -942,11 +940,11 @@ export async function renderProcessedPage(
   quad: Quad,
   filter: FilterType,
   rotation: RotationDegrees,
-  maxOutputDim = 1500
+  maxOutputDim = 1850
 ): Promise<string> {
   const img = await loadImage(originalUrl)
   const warped = warpPerspective(img, quad, maxOutputDim)
   const filtered = applyDocumentFilter(warped, filter)
   const rotated = rotateCanvas(filtered, rotation)
-  return rotated.toDataURL('image/jpeg', 0.9)
+  return rotated.toDataURL('image/jpeg', 0.92)
 }
