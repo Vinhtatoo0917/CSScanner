@@ -327,17 +327,16 @@ function trimQuadSlightly(q: Quad, inset = 0.01): Quad {
   ]
 }
 
-/** Rejects false-positive quads that simply hug the entire outer camera frame */
+/** Rejects ONLY a completely uncropped full-frame rectangle (all 4 corners glued to 0/1) */
 function isFullScreenFrame(q: Quad): boolean {
-  const eps = 0.018
-  let borderCorners = 0
+  const eps = 0.012
+  let exactCorners = 0
   for (const p of q) {
-    if (p.x <= eps || p.x >= 1 - eps || p.y <= eps || p.y >= 1 - eps) {
-      borderCorners++
-    }
+    const nearX = p.x <= eps || p.x >= 1 - eps
+    const nearY = p.y <= eps || p.y >= 1 - eps
+    if (nearX && nearY) exactCorners++
   }
-  const area = quadArea(q)
-  return borderCorners >= 3 && area > 0.87
+  return exactCorners === 4 && quadArea(q) > 0.96
 }
 
 interface LineSeg {
@@ -560,7 +559,7 @@ function extractBestPaperQuad(
       const rect = cv.boundingRect(cnt)
       cnt.delete()
 
-      if (area < totalArea * 0.16 || area > totalArea * 0.89) continue
+      if (area < totalArea * 0.16 || area > totalArea * 0.98) continue
 
       const coversCenter =
         rect.x <= w * 0.52 &&
@@ -637,16 +636,118 @@ function extractBestPaperQuad(
 }
 
 /**
+ * Builds a 1-channel Paper-Similarity binary mask using the sampled paper RGB
+ * from the center of the image. Combines luminance drop + warm/cool chroma
+ * difference (|R-B| and |G-B|) so white A4 paper separates cleanly even from
+ * light beige/tan textured desks!
+ */
+function buildPaperColorMask(
+  imgData: Uint8ClampedArray,
+  w: number,
+  h: number
+): Uint8Array {
+  // Sample 85th-percentile R, G, B from center 34% (ignores dark text, captures true paper white)
+  const histR = new Uint32Array(256)
+  const histG = new Uint32Array(256)
+  const histB = new Uint32Array(256)
+  let count = 0
+  const x0 = Math.floor(w * 0.33)
+  const x1 = Math.floor(w * 0.67)
+  const y0 = Math.floor(h * 0.33)
+  const y1 = Math.floor(h * 0.67)
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const p = (y * w + x) * 4
+      histR[imgData[p]]++
+      histG[imgData[p + 1]]++
+      histB[imgData[p + 2]]++
+      count++
+    }
+  }
+
+  const pct85 = (hist: Uint32Array) => {
+    let acc = 0
+    const target = count * 0.85
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= target) return v
+    }
+    return 225
+  }
+
+  const pR = pct85(histR)
+  const pG = pct85(histG)
+  const pB = pct85(histB)
+  const pLum = (77 * pR + 150 * pG + 29 * pB) >> 8
+  const pRB = pR - pB
+  const pGB = pG - pB
+
+  // Compute combined paper distance score (0 = exact paper white, 255 = definitely desk/background)
+  const total = w * h
+  const distArr = new Uint8Array(total)
+  const distHist = new Uint32Array(256)
+
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    const r = imgData[p]
+    const g = imgData[p + 1]
+    const b = imgData[p + 2]
+    const lum = (77 * r + 150 * g + 29 * b) >> 8
+
+    // Luminance drop below paper (brighter than paper has 0 drop)
+    const lumDrop = pLum > lum ? pLum - lum : 0
+    // Chroma shift from neutral paper white (heavily penalizes beige/yellow/wood/colored desks!)
+    const chromaShift =
+      Math.abs(r - b - pRB) * 1.45 + Math.abs(g - b - pGB) * 0.85
+
+    const score = Math.min(255, Math.round(lumDrop * 0.75 + chromaShift))
+    distArr[i] = score
+    distHist[score]++
+  }
+
+  // Otsu threshold on distance score (clamped to sane paper tolerance [18..58])
+  let sum = 0
+  for (let t = 0; t < 256; t++) sum += t * distHist[t]
+  let sumB = 0
+  let wB = 0
+  let maxVar = 0
+  let otsu = 34
+  for (let t = 0; t < 256; t++) {
+    wB += distHist[t]
+    if (wB === 0) continue
+    const wF = total - wB
+    if (wF === 0) break
+    sumB += t * distHist[t]
+    const mB = sumB / wB
+    const mF = (sum - sumB) / wF
+    const between = wB * wF * (mB - mF) * (mB - mF)
+    if (between > maxVar) {
+      maxVar = between
+      otsu = t
+    }
+  }
+
+  const thresh = Math.max(20, Math.min(55, otsu))
+  const mask = new Uint8Array(total)
+  for (let i = 0; i < total; i++) {
+    mask[i] = distArr[i] <= thresh ? 255 : 0
+  }
+  return mask
+}
+
+/**
  * Multi-pass OpenCV.js WASM A4 Detector:
- * Pass 1: 3-Channel RGB Morphological Close + Canny + RETR_LIST contour (catches white paper vs yellow wood via Blue channel!).
- * Pass 2: HoughLinesP 4-Edge Line Intersector on RGB Canny edges (catches exact 4 straight sides even if a corner has a shadow gap or white surface nearby!).
- * Pass 3: Paper-Whiteness Otsu segmentation (fallback for dark desks, strictly rejecting full-screen false positives).
+ * Pass 1: Adaptive Paper-Color Chroma+Luminance Segmentation (separates white A4 paper cleanly
+ *         from beige/wooden/textured/dark desks at ANY tilt angle and even when filling 85-95% of frame!).
+ * Pass 2: Inverted 3-Channel RGB Canny interior polygon (for white paper on white desk).
+ * Pass 3: Direct RGB Canny contour.
+ * Pass 4: HoughLinesP 4-edge collinear regression (±38° tilt).
  */
 export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   if (!isOpenCvReady() || !window.cv) return null
   const cv = window.cv
 
-  const maxSide = 460
+  const maxSide = 440
   const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
   const w = Math.max(64, Math.round(img.naturalWidth * scale))
   const h = Math.max(64, Math.round(img.naturalHeight * scale))
@@ -658,7 +759,11 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   if (!ctx) return null
   ctx.drawImage(img, 0, 0, w, h)
 
+  const imgData = ctx.getImageData(0, 0, w, h).data
+  const colorMaskData = buildPaperColorMask(imgData, w, h)
+
   const src = cv.imread(canvas)
+  const colorMaskMat = cv.matFromArray(h, w, cv.CV_8UC1, colorMaskData)
   const channels = new cv.MatVector()
   const chClosed = new cv.Mat()
   const chBlur = new cv.Mat()
@@ -667,16 +772,23 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   const closedEdges = new cv.Mat()
   const invEdges = new cv.Mat()
   const dilatedEdges = new cv.Mat()
+  const bigCloseKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(19, 19))
   const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13))
   const bridgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9))
-  const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7))
+  const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9))
   const edgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5))
 
-  let whiteMat: ReturnType<CvRuntime['matFromArray']> | null = null
   const bin = new cv.Mat()
 
   try {
-    // Build 3-channel RGB Canny edge map (white paper vs yellow wood shows strong edge in Blue channel!)
+    // Pass 1: Paper-Color Chroma+Luminance Mask -> big MORPH_CLOSE (fills logos/text inside paper)
+    //         -> MORPH_OPEN (removes desk noise) -> Convex Hull 4-Corner Fit!
+    cv.morphologyEx(colorMaskMat, bin, cv.MORPH_CLOSE, bigCloseKernel)
+    cv.morphologyEx(bin, bin, cv.MORPH_OPEN, openKernel)
+    const colorQuad = extractBestPaperQuad(cv, bin, w, h, false)
+    if (colorQuad) return colorQuad
+
+    // Build 3-channel RGB Canny edge map for edge-based fallback passes
     cv.split(src, channels)
     for (let c = 0; c < 3; c++) {
       const ch = channels.get(c)
@@ -690,49 +802,28 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
       }
     }
 
-    // Bridge small corner gaps in RGB edges
     cv.morphologyEx(combinedEdges, closedEdges, cv.MORPH_CLOSE, bridgeKernel)
     cv.dilate(closedEdges, dilatedEdges, edgeKernel)
 
-    // Pass 1 (Rotation-invariant — works for ANY angled/tilted shot!):
-    // Invert edge walls so the paper interior becomes one solid white polygon at any tilt angle.
+    // Pass 2: Inverted RGB edge interior polygon
     cv.bitwise_not(dilatedEdges, invEdges)
     const interiorQuad = extractBestPaperQuad(cv, invEdges, w, h, true)
     if (interiorQuad) return interiorQuad
 
-    // Pass 2: Closed contour directly from RGB Canny edges (also rotation-invariant!)
+    // Pass 3: Closed contour directly from RGB Canny edges
     const rgbContourQuad = extractBestPaperQuad(cv, dilatedEdges, w, h, true)
     if (rgbContourQuad) return rgbContourQuad
 
-    // Pass 3: HoughLinesP 4-edge line intersection (up to ±38° tilt)
+    // Pass 4: HoughLinesP 4-edge collinear regression
     const houghQuad = detectQuadViaHoughLines(cv, combinedEdges, w, h)
     if (houghQuad) return houghQuad
-
-    // Pass 4: Paper-Whiteness Otsu fallback (for clean dark/wooden desks at any tilt)
-    const imgData = ctx.getImageData(0, 0, w, h).data
-    const whiteness = new Uint8Array(w * h)
-    for (let i = 0, p = 0; i < whiteness.length; i++, p += 4) {
-      const r = imgData[p]
-      const g = imgData[p + 1]
-      const b = imgData[p + 2]
-      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
-      const minC = r < g ? (r < b ? r : b) : g < b ? g : b
-      whiteness[i] = (maxC * 0.2 + minC * 0.8) | 0
-    }
-    whiteMat = cv.matFromArray(h, w, cv.CV_8UC1, whiteness)
-    cv.morphologyEx(whiteMat, chClosed, cv.MORPH_CLOSE, closeKernel)
-    cv.GaussianBlur(chClosed, chBlur, new cv.Size(5, 5), 0)
-    cv.threshold(chBlur, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, closeKernel)
-    cv.morphologyEx(bin, bin, cv.MORPH_OPEN, openKernel)
-    const whiteQuad = extractBestPaperQuad(cv, bin, w, h, false)
-    if (whiteQuad) return whiteQuad
 
     return null
   } catch {
     return null
   } finally {
     src.delete()
+    colorMaskMat.delete()
     channels.delete()
     chClosed.delete()
     chBlur.delete()
@@ -741,12 +832,12 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
     closedEdges.delete()
     invEdges.delete()
     dilatedEdges.delete()
+    bigCloseKernel.delete()
     closeKernel.delete()
     bridgeKernel.delete()
     openKernel.delete()
     edgeKernel.delete()
     bin.delete()
-    if (whiteMat) whiteMat.delete()
   }
 }
 
