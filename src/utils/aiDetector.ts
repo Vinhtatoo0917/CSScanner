@@ -5,7 +5,7 @@ export type AiStatus = 'idle' | 'loading' | 'ready' | 'failed'
 export type AiModelName = 'fastvit' | 'lcnet'
 
 let status: AiStatus = 'idle'
-let activeModel: AiModelName = 'fastvit'
+let activeModel: AiModelName = 'lcnet'
 let scanner: Quadscan | null = null
 let initPromise: Promise<boolean> | null = null
 let isScanning = false
@@ -41,18 +41,17 @@ export function isAiReady(): boolean {
 }
 
 /**
- * Pre-loads the DocAligner ONNX neural network:
- * Tries FastViT-T8 first (Apple Vision Transformer backbone — highest corner accuracy),
- * falls back automatically to LCNet-100 if FastViT cannot be fetched.
+ * Pre-loads DocAligner LCNet-100 ONNX (~4.5MB, optimized specifically for fast mobile CPU WASM —
+ * ~3x faster per frame than FastViT-T8 while keeping high 4-corner accuracy).
  */
 export function initAiDetector(): Promise<boolean> {
   if (isAiReady()) return Promise.resolve(true)
   if (initPromise) return initPromise
 
-  setStatus('loading', 'fastvit')
+  setStatus('loading', 'lcnet')
 
   initPromise = (async () => {
-    for (const preset of ['fastvit', 'lcnet'] as const) {
+    for (const preset of ['lcnet', 'fastvit'] as const) {
       try {
         const instance = new Quadscan({ model: preset })
         await instance.initialize()

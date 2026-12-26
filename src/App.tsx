@@ -88,7 +88,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [canNativeShare] = useState<boolean>(() => canShareFiles())
   const [aiStatus, setAiStatus] = useState<AiStatus>('idle')
-  const [aiModel, setAiModel] = useState<AiModelName>('fastvit')
+  const [aiModel, setAiModel] = useState<AiModelName>('lcnet')
   const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('idle')
   const [showInstallModal, setShowInstallModal] = useState(false)
   const [isStandalone, setIsStandalone] = useState<boolean>(() => isRunningStandalone())
@@ -220,19 +220,30 @@ export default function App() {
     setView({ mode: 'camera', sessionId: created.id })
   }
 
-  const handleCameraCapture = async (sessionId: string, rawDataUrl: string) => {
+  const handleCameraCapture = async (
+    sessionId: string,
+    rawDataUrl: string,
+    lockedQuad?: Quad | null
+  ) => {
     setIsImporting(true)
     await yieldForPaint()
     try {
-      await waitAiBrief(4500)
-      const img = await loadImage(rawDataUrl)
-      const { quad } = await detectDocumentQuadBestAsync(img)
+      let quad: Quad
+      if (lockedQuad) {
+        // Instant path: reuse AI quad already locked on camera (skips 2nd AI run!)
+        quad = lockedQuad
+      } else {
+        await waitAiBrief(4500)
+        const img = await loadImage(rawDataUrl)
+        const res = await detectDocumentQuadBestAsync(img)
+        quad = res.quad
+      }
       const processedUrl = await renderProcessedPage(
         rawDataUrl,
         quad,
         'magic',
         0,
-        1600
+        1500
       )
       setView({
         mode: 'review',
@@ -520,7 +531,9 @@ export default function App() {
 
       {view.mode === 'camera' && (
         <CameraView
-          onCapture={(url) => void handleCameraCapture(view.sessionId, url)}
+          onCapture={(url, lockedQuad) =>
+            void handleCameraCapture(view.sessionId, url, lockedQuad)
+          }
           onPickFiles={(files) => void handlePickFilesIntoSession(view.sessionId, files)}
           onClose={() => {
             const cur = sessions.find((s) => s.id === view.sessionId)

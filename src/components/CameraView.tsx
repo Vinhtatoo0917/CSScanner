@@ -14,7 +14,7 @@ import type { Quad } from '../types'
 import { detectA4QuadWithAI, isAiReady } from '../utils/aiDetector'
 
 interface CameraViewProps {
-  onCapture: (dataUrl: string) => void
+  onCapture: (dataUrl: string, lockedQuad?: Quad | null) => void
   onPickFiles: (files: FileList) => void
   onClose: () => void
   pageCount: number
@@ -67,7 +67,7 @@ function lerpQuad(prev: Quad, next: Quad, alpha: number): Quad {
   ]
 }
 
-const STEADY_FRAMES_NEEDED = 3
+const STEADY_FRAMES_NEEDED = 2
 
 export function CameraView({
   onCapture,
@@ -134,7 +134,21 @@ export function CameraView({
       streamRef.current = null
     }
     const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
-    onCapture(dataUrl)
+    // Reuse already-locked AI quad (with tiny 0.5% trim) so App skips a redundant 2nd AI run!
+    const locked = prevQuadRef.current
+    let trimmedQuad: Quad | null = null
+    if (locked) {
+      const cx = (locked[0].x + locked[1].x + locked[2].x + locked[3].x) / 4
+      const cy = (locked[0].y + locked[1].y + locked[2].y + locked[3].y) / 4
+      const inset = 0.005
+      trimmedQuad = [
+        { x: locked[0].x + (cx - locked[0].x) * inset, y: locked[0].y + (cy - locked[0].y) * inset },
+        { x: locked[1].x + (cx - locked[1].x) * inset, y: locked[1].y + (cy - locked[1].y) * inset },
+        { x: locked[2].x + (cx - locked[2].x) * inset, y: locked[2].y + (cy - locked[2].y) * inset },
+        { x: locked[3].x + (cx - locked[3].x) * inset, y: locked[3].y + (cy - locked[3].y) * inset },
+      ]
+    }
+    onCapture(dataUrl, trimmedQuad)
   }, [cameraReady, onCapture])
 
   useEffect(() => {
@@ -236,7 +250,7 @@ export function CameraView({
         isAiReady()
       ) {
         const roi = getVisibleVideoRoi(video)
-        const maxSide = 320
+        const maxSide = 256
         const scale = Math.min(1, maxSide / Math.max(roi.sw, roi.sh))
         const pw = Math.max(64, Math.round(roi.sw * scale))
         const ph = Math.max(64, Math.round(roi.sh * scale))
@@ -256,12 +270,12 @@ export function CameraView({
 
           if (res) {
             const prev = prevQuadRef.current
-            const smoothed = prev ? lerpQuad(prev, res.quad, 0.45) : res.quad
+            const smoothed = prev ? lerpQuad(prev, res.quad, 0.55) : res.quad
             const delta = prev ? maxCornerDelta(prev, res.quad) : 1
             prevQuadRef.current = smoothed
             setLiveQuad(smoothed)
 
-            if (autoCapture && delta < 0.028 && res.confidence >= 0.35) {
+            if (autoCapture && delta < 0.032 && res.confidence >= 0.35) {
               steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
               setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
               if (steadyRef.current >= STEADY_FRAMES_NEEDED) {
@@ -282,11 +296,11 @@ export function CameraView({
       }
 
       if (!stopped && !capturedLockRef.current) {
-        timerId = window.setTimeout(runLoop, 260)
+        timerId = window.setTimeout(runLoop, 60)
       }
     }
 
-    let timerId = window.setTimeout(runLoop, 350)
+    let timerId = window.setTimeout(runLoop, 80)
     return () => {
       stopped = true
       window.clearTimeout(timerId)
