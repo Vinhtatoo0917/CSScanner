@@ -82,17 +82,16 @@ export default function App() {
   const handleCameraCapture = async (rawDataUrl: string, detectedQuad: Quad) => {
     setIsImporting(true)
     try {
-      const normalized = await normalizeSourceImage(rawDataUrl, 1800)
       const processedUrl = await renderProcessedPage(
-        normalized,
+        rawDataUrl,
         detectedQuad,
         'magic',
         0,
-        1600
+        1350
       )
       const newPage: ScannedPage = {
         id: crypto.randomUUID(),
-        originalUrl: normalized,
+        originalUrl: rawDataUrl,
         processedUrl,
         quad: detectedQuad,
         filter: 'magic',

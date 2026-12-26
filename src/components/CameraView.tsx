@@ -22,24 +22,25 @@ interface CameraViewProps {
   pageCount: number
 }
 
+/**
+ * Exact visible ROI of an HTMLVideoElement rendered with `object-fit: cover`.
+ * Ensures the SVG overlay on screen matches the captured pixels 1:1.
+ */
 function getVisibleVideoRoi(
-  video: HTMLVideoElement,
-  viewport: HTMLElement
+  video: HTMLVideoElement
 ): { sx: number; sy: number; sw: number; sh: number } {
   const vw = video.videoWidth
   const vh = video.videoHeight
-  const cw = viewport.clientWidth || vw
-  const ch = viewport.clientHeight || vh
+  const cw = video.clientWidth || vw
+  const ch = video.clientHeight || vh
 
-  const videoAspect = vw / vh
-  const boxAspect = cw / ch
+  const coverScale = Math.max(cw / vw, ch / vh)
+  const sw = Math.min(vw, cw / coverScale)
+  const sh = Math.min(vh, ch / coverScale)
+  const sx = Math.max(0, (vw - sw) / 2)
+  const sy = Math.max(0, (vh - sh) / 2)
 
-  if (videoAspect > boxAspect) {
-    const sw = vh * boxAspect
-    return { sx: (vw - sw) / 2, sy: 0, sw, sh: vh }
-  }
-  const sh = vw / boxAspect
-  return { sx: 0, sy: (vh - sh) / 2, sw: vw, sh }
+  return { sx, sy, sw, sh }
 }
 
 function lerpQuad(prev: Quad, next: Quad, alpha: number): Quad {
@@ -69,7 +70,6 @@ export function CameraView({
   onClose,
   pageCount,
 }: CameraViewProps) {
-  const viewportRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -77,6 +77,7 @@ export function CameraView({
   const liveQuadRef = useRef<Quad>(DEFAULT_INSET_QUAD)
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
+  const [autoDetect, setAutoDetect] = useState(true)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
   const [cameraReady, setCameraReady] = useState(false)
@@ -166,28 +167,34 @@ export function CameraView({
   useEffect(() => {
     if (!cameraReady) return
 
+    if (!autoDetect) {
+      liveQuadRef.current = DEFAULT_INSET_QUAD
+      setLiveQuad(DEFAULT_INSET_QUAD)
+      setDocDetected(false)
+      return
+    }
+
     let rafId = 0
     let lastTick = 0
     const scratchCanvas = document.createElement('canvas')
 
     const tick = (now: number) => {
-      if (now - lastTick >= 140) {
+      if (now - lastTick >= 150) {
         lastTick = now
         const video = videoRef.current
-        const viewport = viewportRef.current
         if (
           video &&
-          viewport &&
           video.readyState >= 2 &&
           video.videoWidth > 0 &&
           video.videoHeight > 0
         ) {
-          const roi = getVisibleVideoRoi(video, viewport)
+          const roi = getVisibleVideoRoi(video)
           const res = detectDocumentQuadLive(video, scratchCanvas, roi)
+          const targetQuad = res.detected ? res.quad : DEFAULT_INSET_QUAD
           const smoothed = lerpQuad(
             liveQuadRef.current,
-            res.quad,
-            res.detected ? 0.35 : 0.2
+            targetQuad,
+            res.detected ? 0.35 : 0.25
           )
           liveQuadRef.current = smoothed
           setLiveQuad(smoothed)
@@ -199,7 +206,7 @@ export function CameraView({
 
     rafId = window.requestAnimationFrame(tick)
     return () => window.cancelAnimationFrame(rafId)
-  }, [cameraReady])
+  }, [cameraReady, autoDetect])
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0]
@@ -217,17 +224,18 @@ export function CameraView({
 
   const handleCapture = () => {
     const video = videoRef.current
-    const viewport = viewportRef.current
-    if (!video || !viewport || !cameraReady || video.videoWidth === 0) return
+    if (!video || !cameraReady || video.videoWidth === 0) return
 
     setShutterFlash(true)
-    setTimeout(() => setShutterFlash(false), 160)
+    setTimeout(() => setShutterFlash(false), 140)
 
-    // Capture exact visible ROI so liveQuad aligns 1:1 with the captured frame
-    const roi = getVisibleVideoRoi(video, viewport)
+    // Capture exact visible ROI capped to 1400px so it's fast AND matches overlay 1:1
+    const roi = getVisibleVideoRoi(video)
+    const maxDim = 1400
+    const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
     const canvas = document.createElement('canvas')
-    canvas.width = Math.round(roi.sw)
-    canvas.height = Math.round(roi.sh)
+    canvas.width = Math.max(100, Math.round(roi.sw * downscale))
+    canvas.height = Math.max(100, Math.round(roi.sh * downscale))
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
@@ -242,12 +250,13 @@ export function CameraView({
       canvas.width,
       canvas.height
     )
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.94)
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
+    const activeQuad = autoDetect ? liveQuadRef.current : DEFAULT_INSET_QUAD
     const snapshotQuad: Quad = [
-      { ...liveQuadRef.current[0] },
-      { ...liveQuadRef.current[1] },
-      { ...liveQuadRef.current[2] },
-      { ...liveQuadRef.current[3] },
+      { ...activeQuad[0] },
+      { ...activeQuad[1] },
+      { ...activeQuad[2] },
+      { ...activeQuad[3] },
     ]
     onCapture(dataUrl, snapshotQuad)
   }
@@ -268,12 +277,18 @@ export function CameraView({
           <X size={22} />
         </button>
 
-        <div className="camera-badge">
-          <span className="dot" />
+        <button
+          type="button"
+          className="tool-chip"
+          onClick={() => setAutoDetect((v) => !v)}
+          title="Chuyển chế độ bắt viền tự động hoặc khung cố định"
+        >
+          <ScanLine size={15} />
           <span>
-            Tự động crop{pageCount > 0 ? ` • ${pageCount} trang` : ''}
+            {autoDetect ? 'Tự động bắt viền' : 'Khung cố định'}
+            {pageCount > 0 ? ` • ${pageCount}` : ''}
           </span>
-        </div>
+        </button>
 
         <div className="camera-top-actions">
           {torchSupported && (
@@ -299,7 +314,7 @@ export function CameraView({
         </div>
       </header>
 
-      <div ref={viewportRef} className="camera-viewport">
+      <div className="camera-viewport">
         {cameraError ? (
           <div className="camera-fallback">
             <AlertCircle size={44} className="fallback-icon" />
@@ -335,7 +350,7 @@ export function CameraView({
             />
             {shutterFlash && <div className="shutter-flash" />}
 
-            {/* Real-time Auto-Crop Polygon Overlay */}
+            {/* Real-time 1:1 Auto-Crop Polygon Overlay */}
             <svg
               className="camera-live-crop-svg"
               viewBox="0 0 100 100"
@@ -360,11 +375,11 @@ export function CameraView({
                 points={polygonPoints}
                 fill={
                   docDetected
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : 'rgba(16, 185, 129, 0.05)'
+                    ? 'rgba(16, 185, 129, 0.12)'
+                    : 'rgba(16, 185, 129, 0.04)'
                 }
                 stroke={docDetected ? '#10b981' : '#34d399'}
-                strokeWidth={docDetected ? '0.9' : '0.65'}
+                strokeWidth={docDetected ? '0.9' : '0.7'}
                 strokeDasharray={docDetected ? undefined : '2.2 1.4'}
                 vectorEffect="non-scaling-stroke"
               />
@@ -373,10 +388,10 @@ export function CameraView({
                   key={idx}
                   cx={pt.x * 100}
                   cy={pt.y * 100}
-                  r="1.3"
+                  r="1.2"
                   fill="#10b981"
                   stroke="#ffffff"
-                  strokeWidth="0.45"
+                  strokeWidth="0.4"
                 />
               ))}
             </svg>
@@ -386,8 +401,8 @@ export function CameraView({
                 <ScanLine size={15} />
                 <span>
                   {docDetected
-                    ? 'Đã bắt gọn tài liệu — Bấm chụp để cắt & làm nét'
-                    : 'Đưa giấy vào khung xanh — Chụp sẽ tự cắt theo khung'}
+                    ? 'Đã bắt gọn trang giấy — Bấm chụp ngay'
+                    : 'Đặt tài liệu vừa khung xanh rồi bấm chụp'}
                 </span>
               </div>
             </div>
