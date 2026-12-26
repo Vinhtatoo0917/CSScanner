@@ -10,7 +10,7 @@ import type {
   ScannedPage,
 } from './types'
 import {
-  detectDocumentQuad,
+  detectDocumentQuadWithConfidence,
   loadImage,
   normalizeSourceImage,
   renderProcessedPage,
@@ -79,21 +79,23 @@ export default function App() {
     savePages(pages)
   }, [pages, hydrated])
 
-  const handleCameraCapture = async (rawDataUrl: string, detectedQuad: Quad) => {
+  const handleCameraCapture = async (rawDataUrl: string) => {
     setIsImporting(true)
     try {
+      const img = await loadImage(rawDataUrl)
+      const { quad, detected } = detectDocumentQuadWithConfidence(img)
       const processedUrl = await renderProcessedPage(
         rawDataUrl,
-        detectedQuad,
+        quad,
         'magic',
         0,
-        1350
+        1500
       )
       const newPage: ScannedPage = {
         id: crypto.randomUUID(),
         originalUrl: rawDataUrl,
         processedUrl,
-        quad: detectedQuad,
+        quad,
         filter: 'magic',
         rotation: 0,
         createdAt: Date.now(),
@@ -101,7 +103,9 @@ export default function App() {
       setPages((prev) => [...prev, newPage])
       setView({ mode: 'workspace' })
       showToast(
-        'Đã tự động cắt & làm nét trang tài liệu! Sẵn sàng xuất hoặc gửi PDF.',
+        detected
+          ? 'Đã tự động nhận diện vừa khung giấy A4 & làm nét rõ chữ!'
+          : 'Đã cắt & làm nét trang tài liệu! Bấm "Sửa" nếu muốn căn lại 4 góc.',
         'success'
       )
     } catch {
@@ -123,15 +127,15 @@ export default function App() {
       // Auto-crop & sharpen all selected images immediately (user can still tap "Sửa" to fine-tune)
       const added: ScannedPage[] = []
       for (const file of files) {
-        const normalized = await normalizeSourceImage(file, 1800)
+        const normalized = await normalizeSourceImage(file, 1600)
         const img = await loadImage(normalized)
-        const quad = detectDocumentQuad(img)
+        const { quad } = detectDocumentQuadWithConfidence(img)
         const processedUrl = await renderProcessedPage(
           normalized,
           quad,
           'magic',
           0,
-          1600
+          1500
         )
         added.push({
           id: crypto.randomUUID(),

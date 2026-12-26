@@ -8,10 +8,10 @@ export const FULL_QUAD: Quad = [
 ]
 
 export const DEFAULT_INSET_QUAD: Quad = [
-  { x: 0.07, y: 0.1 },
-  { x: 0.93, y: 0.1 },
-  { x: 0.93, y: 0.9 },
-  { x: 0.07, y: 0.9 },
+  { x: 0.06, y: 0.08 },
+  { x: 0.94, y: 0.08 },
+  { x: 0.94, y: 0.92 },
+  { x: 0.06, y: 0.92 },
 ]
 
 export interface QuadDetectionResult {
@@ -28,12 +28,9 @@ export function loadImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
-/**
- * Normalizes large photos to a fast, crisp maximum dimension (~1400px).
- */
 export async function normalizeSourceImage(
   fileOrDataUrl: File | Blob | string,
-  maxDimension = 1400
+  maxDimension = 1600
 ): Promise<string> {
   let url: string
   let shouldRevoke = false
@@ -61,7 +58,7 @@ export async function normalizeSourceImage(
     ctx.imageSmoothingQuality = 'high'
     ctx.drawImage(img, 0, 0, targetW, targetH)
 
-    return canvas.toDataURL('image/jpeg', 0.9)
+    return canvas.toDataURL('image/jpeg', 0.92)
   } finally {
     if (shouldRevoke) {
       URL.revokeObjectURL(url)
@@ -69,10 +66,135 @@ export async function normalizeSourceImage(
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/*  A4 Document Quad Detector (Sobel Edge + Center Paper Flood-Fill + Hull)   */
+/* -------------------------------------------------------------------------- */
+
+function cross(o: Point, a: Point, b: Point): number {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+function quadAreaShoelace(pts: Quad): number {
+  return (
+    0.5 *
+    Math.abs(
+      pts[0].x * pts[1].y -
+        pts[1].x * pts[0].y +
+        pts[1].x * pts[2].y -
+        pts[2].x * pts[1].y +
+        pts[2].x * pts[3].y -
+        pts[3].x * pts[2].y +
+        pts[3].x * pts[0].y -
+        pts[0].x * pts[3].y
+    )
+  )
+}
+
+/** Andrew's monotone chain convex hull */
+function convexHull(points: Point[]): Point[] {
+  if (points.length <= 3) return points
+  const sorted = [...points].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x))
+  const lower: Point[] = []
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop()
+    }
+    lower.push(p)
+  }
+  const upper: Point[] = []
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i]
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop()
+    }
+    upper.push(p)
+  }
+  lower.pop()
+  upper.pop()
+  return lower.concat(upper)
+}
+
 /**
- * Detects a single connected bright paper sheet centered in the frame against
- * a darker contrasting surface. Ignores disconnected lights/glare and falls
- * back cleanly to DEFAULT_INSET_QUAD when confidence is low.
+ * Finds the 4 vertices on a convex hull that maximize the inscribed quadrilateral area,
+ * then orders them clockwise starting from top-left: [TL, TR, BR, BL].
+ */
+function fitBestQuadOnHull(hull: Point[]): Quad | null {
+  const n = hull.length
+  if (n < 4) return null
+
+  // Initialize 4 indices spaced around the hull
+  let idx: [number, number, number, number] = [
+    0,
+    Math.floor(n / 4),
+    Math.floor(n / 2),
+    Math.floor((3 * n) / 4),
+  ]
+
+  const areaOf = (a: number, b: number, c: number, d: number) =>
+    quadAreaShoelace([hull[a], hull[b], hull[c], hull[d]])
+
+  // Coordinate ascent over hull vertices (converges to global optimum on convex hulls in ~3 passes)
+  let improved = true
+  let iter = 0
+  while (improved && iter < 8) {
+    improved = false
+    iter++
+    for (let k = 0; k < 4; k++) {
+      let bestPos = idx[k]
+      let bestArea = areaOf(idx[0], idx[1], idx[2], idx[3])
+      for (let candidate = 0; candidate < n; candidate++) {
+        if (
+          candidate === idx[0] ||
+          candidate === idx[1] ||
+          candidate === idx[2] ||
+          candidate === idx[3]
+        ) {
+          continue
+        }
+        const trial: [number, number, number, number] = [...idx]
+        trial[k] = candidate
+        const a = areaOf(trial[0], trial[1], trial[2], trial[3])
+        if (a > bestArea) {
+          bestArea = a
+          bestPos = candidate
+          improved = true
+        }
+      }
+      idx[k] = bestPos
+    }
+  }
+
+  // Order the 4 chosen corners clockwise: TL, TR, BR, BL
+  const corners = idx.map((i) => hull[i])
+  const cx = corners.reduce((s, p) => s + p.x, 0) / 4
+  const cy = corners.reduce((s, p) => s + p.y, 0) / 4
+
+  // Sort clockwise by angle around centroid
+  corners.sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx))
+
+  // Rotate array so the corner closest to top-left (min x + y) is index 0
+  let tlIdx = 0
+  let minSum = Infinity
+  for (let i = 0; i < 4; i++) {
+    const s = corners[i].x + corners[i].y
+    if (s < minSum) {
+      minSum = s
+      tlIdx = i
+    }
+  }
+
+  return [
+    corners[tlIdx],
+    corners[(tlIdx + 1) % 4],
+    corners[(tlIdx + 2) % 4],
+    corners[(tlIdx + 3) % 4],
+  ]
+}
+
+/**
+ * High-accuracy post-capture A4 document detector.
+ * Combines 3x3 smoothing, Sobel edge barrier, Otsu + center paper luminance
+ * flood-fill, and convex-hull maximum-area quadrilateral fitting.
  */
 function detectQuadFromImageData(
   data: Uint8ClampedArray,
@@ -80,13 +202,33 @@ function detectQuadFromImageData(
   h: number
 ): QuadDetectionResult {
   const total = w * h
-  const gray = new Uint8Array(total)
+  const rawGray = new Uint8Array(total)
   const hist = new Uint32Array(256)
 
   for (let i = 0, p = 0; i < total; i++, p += 4) {
     const lum = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
-    gray[i] = lum
+    rawGray[i] = lum
     hist[lum]++
+  }
+
+  // 3x3 box blur to suppress text lines & sensor noise while keeping paper borders sharp
+  const gray = new Uint8Array(total)
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x
+      gray[i] =
+        (rawGray[i - w - 1] +
+          rawGray[i - w] +
+          rawGray[i - w + 1] +
+          rawGray[i - 1] +
+          rawGray[i] +
+          rawGray[i + 1] +
+          rawGray[i + w - 1] +
+          rawGray[i + w] +
+          rawGray[i + w + 1]) /
+        9
+    }
   }
 
   // Otsu threshold
@@ -95,7 +237,7 @@ function detectQuadFromImageData(
   let sumB = 0
   let wB = 0
   let maxVar = 0
-  let threshold = 140
+  let otsuThresh = 135
 
   for (let t = 0; t < 256; t++) {
     wB += hist[t]
@@ -108,26 +250,75 @@ function detectQuadFromImageData(
     const between = wB * wF * (mB - mF) * (mB - mF)
     if (between > maxVar) {
       maxVar = between
-      threshold = t
+      otsuThresh = t
     }
   }
 
-  // Need clear contrast separation between paper and desk/background
-  if (maxVar < 420) {
-    return { quad: DEFAULT_INSET_QUAD, detected: false }
+  // Estimate paper luminance from the center 30% of the image (80th percentile = paper, ignores dark text)
+  const centerHist = new Uint32Array(256)
+  let centerCount = 0
+  const xStart = Math.floor(w * 0.35)
+  const xEnd = Math.floor(w * 0.65)
+  const yStart = Math.floor(h * 0.35)
+  const yEnd = Math.floor(h * 0.65)
+  for (let y = yStart; y < yEnd; y++) {
+    for (let x = xStart; x < xEnd; x++) {
+      centerHist[gray[y * w + x]]++
+      centerCount++
+    }
+  }
+  let acc = 0
+  let paperLum = 200
+  for (let t = 0; t < 256; t++) {
+    acc += centerHist[t]
+    if (acc >= centerCount * 0.8) {
+      paperLum = t
+      break
+    }
   }
 
-  // Build binary mask of bright pixels
+  // Compute Sobel gradient magnitude to reinforce paper border separation
+  const grad = new Uint8Array(total)
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x
+      const gx =
+        -gray[i - w - 1] +
+        gray[i - w + 1] -
+        2 * gray[i - 1] +
+        2 * gray[i + 1] -
+        gray[i + w - 1] +
+        gray[i + w + 1]
+      const gy =
+        -gray[i - w - 1] -
+        2 * gray[i - w] -
+        gray[i - w + 1] +
+        gray[i + w - 1] +
+        2 * gray[i + w] +
+        gray[i + w + 1]
+      const mag = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2)
+      grad[i] = mag
+    }
+  }
+
+  // Choose effective threshold between Otsu and paper luminance drop
+  const paperThreshold =
+    maxVar >= 300
+      ? Math.max(otsuThresh, paperLum - 52)
+      : Math.max(85, paperLum - 38)
+
   const mask = new Uint8Array(total)
   for (let i = 0; i < total; i++) {
-    mask[i] = gray[i] > threshold ? 1 : 0
+    // Allow text inside paper if it's surrounded, or mark bright non-border pixels
+    mask[i] = gray[i] >= paperThreshold && grad[i] < 48 ? 1 : 0
   }
 
-  // Find a seed near the center of the frame
+  // Find brightest clean paper seed near center
   const cx = w >> 1
   const cy = h >> 1
   let seed = -1
-  for (let r = 0; r <= Math.min(w, h) * 0.15 && seed === -1; r += 2) {
+  for (let r = 0; r <= Math.min(w, h) * 0.2 && seed === -1; r += 2) {
     for (let dy = -r; dy <= r && seed === -1; dy += 2) {
       for (let dx = -r; dx <= r; dx += 2) {
         const sx = cx + dx
@@ -144,24 +335,15 @@ function detectQuadFromImageData(
     return { quad: DEFAULT_INSET_QUAD, detected: false }
   }
 
-  // Flood-fill (BFS) ONLY the connected document sheet containing the center seed
+  // BFS flood-fill ONLY the connected A4 paper sheet
   const visited = new Uint8Array(total)
   const queue = new Int32Array(total)
   let qHead = 0
   let qTail = 0
-
   visited[seed] = 1
   queue[qTail++] = seed
 
-  let minSum = Infinity
-  let maxDiff = -Infinity
-  let maxSum = -Infinity
-  let minDiff = Infinity
-  let tl: Point = { x: 0, y: 0 }
-  let tr: Point = { x: 1, y: 0 }
-  let br: Point = { x: 1, y: 1 }
-  let bl: Point = { x: 0, y: 1 }
-
+  const boundaryPts: Point[] = []
   let blobPixels = 0
   let borderTouches = 0
 
@@ -175,137 +357,92 @@ function detectQuadFromImageData(
       borderTouches++
     }
 
-    const s = x + y
-    const d = x - y
-    if (s < minSum) {
-      minSum = s
-      tl = { x: x / w, y: y / h }
-    }
-    if (d > maxDiff) {
-      maxDiff = d
-      tr = { x: x / w, y: y / h }
-    }
-    if (s > maxSum) {
-      maxSum = s
-      br = { x: x / w, y: y / h }
-    }
-    if (d < minDiff) {
-      minDiff = d
-      bl = { x: x / w, y: y / h }
+    let isBoundary = false
+    const neighbors = [
+      x > 0 ? idx - 1 : -1,
+      x < w - 1 ? idx + 1 : -1,
+      y > 0 ? idx - w : -1,
+      y < h - 1 ? idx + w : -1,
+    ]
+
+    for (const n of neighbors) {
+      if (n === -1 || !mask[n]) {
+        isBoundary = true
+      } else if (!visited[n]) {
+        visited[n] = 1
+        queue[qTail++] = n
+      }
     }
 
-    // 4-neighbor expansion
-    if (x > 0) {
-      const n = idx - 1
-      if (mask[n] && !visited[n]) {
-        visited[n] = 1
-        queue[qTail++] = n
-      }
-    }
-    if (x < w - 1) {
-      const n = idx + 1
-      if (mask[n] && !visited[n]) {
-        visited[n] = 1
-        queue[qTail++] = n
-      }
-    }
-    if (y > 0) {
-      const n = idx - w
-      if (mask[n] && !visited[n]) {
-        visited[n] = 1
-        queue[qTail++] = n
-      }
-    }
-    if (y < h - 1) {
-      const n = idx + w
-      if (mask[n] && !visited[n]) {
-        visited[n] = 1
-        queue[qTail++] = n
-      }
+    if (isBoundary) {
+      boundaryPts.push({ x: x / w, y: y / h })
     }
   }
 
   const areaRatio = blobPixels / total
   const perimeter = 2 * (w + h)
-  // Reject if blob bleeds into screen borders (bright background) or is too small/huge
-  if (areaRatio < 0.14 || areaRatio > 0.9 || borderTouches > perimeter * 0.28) {
+
+  // If paper fills almost the entire frame (>92%) or bleeds heavily into all edges
+  if (areaRatio > 0.92 || borderTouches > perimeter * 0.42) {
+    return { quad: FULL_QUAD, detected: false }
+  }
+
+  if (areaRatio < 0.12 || boundaryPts.length < 20) {
     return { quad: DEFAULT_INSET_QUAD, detected: false }
   }
 
-  const pts: Quad = [tl, tr, br, bl]
-  const quadArea =
-    0.5 *
-    Math.abs(
-      pts[0].x * pts[1].y -
-        pts[1].x * pts[0].y +
-        pts[1].x * pts[2].y -
-        pts[2].x * pts[1].y +
-        pts[2].x * pts[3].y -
-        pts[3].x * pts[2].y +
-        pts[3].x * pts[0].y -
-        pts[0].x * pts[3].y
-    )
-
-  // Check rectangularity: blob should fill most of its bounding quad (at least 65%)
-  if (quadArea < 0.14 || areaRatio / quadArea < 0.62) {
+  // Compute convex hull of the paper sheet and fit the exact 4 corners
+  const hull = convexHull(boundaryPts)
+  const fittedQuad = fitBestQuadOnHull(hull)
+  if (!fittedQuad) {
     return { quad: DEFAULT_INSET_QUAD, detected: false }
   }
 
-  // Ensure non-degenerate corner ordering
-  if (
-    tl.x >= tr.x - 0.15 ||
-    bl.x >= br.x - 0.15 ||
-    tl.y >= bl.y - 0.15 ||
-    tr.y >= br.y - 0.15
-  ) {
+  const quadArea = quadAreaShoelace(fittedQuad)
+  // Rectangularity check: an A4 sheet fills most of its convex hull quad
+  if (quadArea < 0.14 || areaRatio / quadArea < 0.58) {
     return { quad: DEFAULT_INSET_QUAD, detected: false }
   }
 
-  return { quad: pts, detected: true }
+  // Slight 0.5% inward inset to trim dark desk fringe at paper border
+  const midX = (fittedQuad[0].x + fittedQuad[1].x + fittedQuad[2].x + fittedQuad[3].x) / 4
+  const midY = (fittedQuad[0].y + fittedQuad[1].y + fittedQuad[2].y + fittedQuad[3].y) / 4
+  const trimmed: Quad = [
+    { x: fittedQuad[0].x + (midX - fittedQuad[0].x) * 0.012, y: fittedQuad[0].y + (midY - fittedQuad[0].y) * 0.012 },
+    { x: fittedQuad[1].x + (midX - fittedQuad[1].x) * 0.012, y: fittedQuad[1].y + (midY - fittedQuad[1].y) * 0.012 },
+    { x: fittedQuad[2].x + (midX - fittedQuad[2].x) * 0.012, y: fittedQuad[2].y + (midY - fittedQuad[2].y) * 0.012 },
+    { x: fittedQuad[3].x + (midX - fittedQuad[3].x) * 0.012, y: fittedQuad[3].y + (midY - fittedQuad[3].y) * 0.012 },
+  ]
+
+  return { quad: trimmed, detected: true }
 }
 
-/**
- * Fast live detection from an HTMLVideoElement or HTMLImageElement.
- */
-export function detectDocumentQuadLive(
-  source: HTMLVideoElement | HTMLImageElement,
-  scratchCanvas?: HTMLCanvasElement,
-  roi?: { sx: number; sy: number; sw: number; sh: number }
+export function detectDocumentQuadWithConfidence(
+  img: HTMLImageElement
 ): QuadDetectionResult {
-  const srcW =
-    source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth
-  const srcH =
-    source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight
+  const maxSide = 280
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
+  const w = Math.max(32, Math.round(img.naturalWidth * scale))
+  const h = Math.max(32, Math.round(img.naturalHeight * scale))
 
-  if (srcW < 16 || srcH < 16) {
-    return { quad: DEFAULT_INSET_QUAD, detected: false }
-  }
-
-  const sx = roi ? roi.sx : 0
-  const sy = roi ? roi.sy : 0
-  const sw = roi ? roi.sw : srcW
-  const sh = roi ? roi.sh : srcH
-
-  const maxSide = 150
-  const scale = Math.min(1, maxSide / Math.max(sw, sh))
-  const w = Math.max(24, Math.round(sw * scale))
-  const h = Math.max(24, Math.round(sh * scale))
-
-  const canvas = scratchCanvas ?? document.createElement('canvas')
-  if (canvas.width !== w) canvas.width = w
-  if (canvas.height !== h) canvas.height = h
-
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) return { quad: DEFAULT_INSET_QUAD, detected: false }
 
-  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h)
+  ctx.drawImage(img, 0, 0, w, h)
   const { data } = ctx.getImageData(0, 0, w, h)
   return detectQuadFromImageData(data, w, h)
 }
 
 export function detectDocumentQuad(img: HTMLImageElement): Quad {
-  return detectDocumentQuadLive(img).quad
+  return detectDocumentQuadWithConfidence(img).quad
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Perspective Warp (snaps cleanly to A4 proportions when close to A4)       */
+/* -------------------------------------------------------------------------- */
 
 function solveLinearSystem8(A: number[][], b: number[]): number[] | null {
   const n = 8
@@ -382,19 +519,14 @@ function isAxisAlignedRect(quad: Quad): boolean {
   )
 }
 
-/**
- * Performs 4-corner perspective correction.
- * Uses hardware-accelerated drawImage fast-path when the quad is rectangular.
- */
 export function warpPerspective(
   img: HTMLImageElement,
   quad: Quad,
-  maxOutputDim = 1350
+  maxOutputDim = 1500
 ): HTMLCanvasElement {
   const srcW = img.naturalWidth
   const srcH = img.naturalHeight
 
-  // Ultra-fast GPU path (<2ms) for axis-aligned rectangular crops
   if (isAxisAlignedRect(quad)) {
     const sx = Math.max(0, Math.round(quad[0].x * srcW))
     const sy = Math.max(0, Math.round(quad[0].y * srcH))
@@ -428,6 +560,17 @@ export function warpPerspective(
 
   let outW = Math.max(100, Math.round(Math.max(widthTop, widthBottom)))
   let outH = Math.max(100, Math.round(Math.max(heightLeft, heightRight)))
+
+  // If proportions are close to A4 (within 18%), normalize to crisp A4 ratio (1 : 1.414)
+  const A4_RATIO = 1.4142
+  const aspect = outH >= outW ? outH / outW : outW / outH
+  if (Math.abs(aspect - A4_RATIO) < 0.24) {
+    if (outH >= outW) {
+      outW = Math.round(outH / A4_RATIO)
+    } else {
+      outH = Math.round(outW / A4_RATIO)
+    }
+  }
 
   const scale = Math.min(1, maxOutputDim / Math.max(outW, outH))
   outW = Math.max(100, Math.round(outW * scale))
@@ -530,51 +673,125 @@ export function warpPerspective(
   return outCanvas
 }
 
-function buildIntegralImage(lum: Uint8Array, w: number, h: number): Float64Array {
-  const stride = w + 1
-  const integral = new Float64Array(stride * (h + 1))
-
-  for (let y = 1; y <= h; y++) {
-    let rowSum = 0
-    const lumOffset = (y - 1) * w
-    const curRow = y * stride
-    const prevRow = (y - 1) * stride
-    for (let x = 1; x <= w; x++) {
-      rowSum += lum[lumOffset + (x - 1)]
-      integral[curRow + x] = integral[prevRow + x] + rowSum
-    }
-  }
-  return integral
-}
-
-function queryWindowMean(
-  integral: Float64Array,
-  w: number,
-  h: number,
-  x: number,
-  y: number,
-  radius: number
-): number {
-  const r = Math.max(1, radius | 0)
-  const stride = w + 1
-  const x1 = x > r ? x - r : 0
-  const y1 = y > r ? y - r : 0
-  const x2 = x + r < w ? x + r : w - 1
-  const y2 = y + r < h ? y + r : h - 1
-
-  const count = (x2 - x1 + 1) * (y2 - y1 + 1)
-  const sum =
-    integral[(y2 + 1) * stride + (x2 + 1)] -
-    integral[y1 * stride + (x2 + 1)] -
-    integral[(y2 + 1) * stride + x1] +
-    integral[y1 * stride + x1]
-
-  return sum / count
-}
+/* -------------------------------------------------------------------------- */
+/*  Scanner-Grade Clear Document Enhancement (Local-Max Paper Illumination)   */
+/* -------------------------------------------------------------------------- */
 
 /**
- * Applies fast CamScanner-style document enhancement filters.
+ * Estimates the smooth illumination / paper-background surface via a fast
+ * separable morphological dilation (local max) on a 1/4-resolution copy.
+ * Unlike local-mean, local-max ignores dark text completely — producing pure
+ * snow-white paper with zero gray halos around paragraphs!
  */
+function estimatePaperBackground(
+  sourceCanvas: HTMLCanvasElement,
+  w: number,
+  h: number
+): Uint8ClampedArray {
+  const sw = Math.max(32, Math.round(w / 4))
+  const sh = Math.max(32, Math.round(h / 4))
+
+  const small = document.createElement('canvas')
+  small.width = sw
+  small.height = sh
+  const sCtx = small.getContext('2d', { willReadFrequently: true })!
+  sCtx.drawImage(sourceCanvas, 0, 0, sw, sh)
+  const srcImg = sCtx.getImageData(0, 0, sw, sh)
+  const src = srcImg.data
+
+  const radius = Math.max(5, Math.round(Math.min(sw, sh) * 0.04))
+
+  // Horizontal max pass
+  const tmp = new Uint8ClampedArray(src.length)
+  for (let y = 0; y < sh; y++) {
+    const row = y * sw * 4
+    for (let x = 0; x < sw; x++) {
+      const x1 = x > radius ? x - radius : 0
+      const x2 = x + radius < sw ? x + radius : sw - 1
+      let mr = 0
+      let mg = 0
+      let mb = 0
+      for (let k = x1; k <= x2; k++) {
+        const idx = row + k * 4
+        if (src[idx] > mr) mr = src[idx]
+        if (src[idx + 1] > mg) mg = src[idx + 1]
+        if (src[idx + 2] > mb) mb = src[idx + 2]
+      }
+      const dst = row + x * 4
+      tmp[dst] = mr
+      tmp[dst + 1] = mg
+      tmp[dst + 2] = mb
+      tmp[dst + 3] = 255
+    }
+  }
+
+  // Vertical max pass
+  const dilated = new Uint8ClampedArray(src.length)
+  for (let y = 0; y < sh; y++) {
+    const y1 = y > radius ? y - radius : 0
+    const y2 = y + radius < sh ? y + radius : sh - 1
+    for (let x = 0; x < sw; x++) {
+      let mr = 0
+      let mg = 0
+      let mb = 0
+      for (let k = y1; k <= y2; k++) {
+        const idx = (k * sw + x) * 4
+        if (tmp[idx] > mr) mr = tmp[idx]
+        if (tmp[idx + 1] > mg) mg = tmp[idx + 1]
+        if (tmp[idx + 2] > mb) mb = tmp[idx + 2]
+      }
+      const dst = (y * sw + x) * 4
+      dilated[dst] = mr
+      dilated[dst + 1] = mg
+      dilated[dst + 2] = mb
+      dilated[dst + 3] = 255
+    }
+  }
+
+  sCtx.putImageData(new ImageData(dilated, sw, sh), 0, 0)
+
+  // Smooth bilinear upscale back to full resolution via Canvas 2D GPU
+  const bgCanvas = document.createElement('canvas')
+  bgCanvas.width = w
+  bgCanvas.height = h
+  const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true })!
+  bgCtx.imageSmoothingEnabled = true
+  bgCtx.imageSmoothingQuality = 'high'
+  bgCtx.drawImage(small, 0, 0, w, h)
+  return bgCtx.getImageData(0, 0, w, h).data
+}
+
+/** Fast luminance-guided 3x3 unsharp mask for razor-sharp scanned text */
+function sharpenText(data: Uint8ClampedArray, w: number, h: number, strength = 0.55): void {
+  const lum = new Uint8Array(w * h)
+  for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
+    lum[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
+  }
+
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x
+      const center = lum[i]
+      // Skip pure white paper background for speed & zero noise
+      if (center >= 248) continue
+
+      const avg =
+        (lum[i - 1] + lum[i + 1] + lum[i - w] + lum[i + w]) * 0.25
+      const delta = (center - avg) * strength
+      if (delta > -2 && delta < 2) continue
+
+      const p = i * 4
+      const r = data[p] + delta
+      const g = data[p + 1] + delta
+      const b = data[p + 2] + delta
+      data[p] = r < 0 ? 0 : r > 255 ? 255 : r | 0
+      data[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g | 0
+      data[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b | 0
+    }
+  }
+}
+
 export function applyDocumentFilter(
   sourceCanvas: HTMLCanvasElement,
   filter: FilterType
@@ -592,103 +809,84 @@ export function applyDocumentFilter(
 
   const imgData = ctx.getImageData(0, 0, w, h)
   const data = imgData.data
+  const bg = estimatePaperBackground(sourceCanvas, w, h)
   const total = w * h
 
-  if (filter === 'grayscale') {
-    const lum = new Uint8Array(total)
-    const hist = new Uint32Array(256)
-    for (let i = 0, p = 0; i < total; i++, p += 4) {
-      const v = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
-      lum[i] = v
-      hist[v]++
-    }
-
-    let acc = 0
-    let low = 0
-    let high = 255
-    for (let i = 0; i < 256; i++) {
-      acc += hist[i]
-      if (acc >= total * 0.02 && low === 0) low = i
-      if (acc >= total * 0.92) {
-        high = i
-        break
-      }
-    }
-    const invRange = 255 / Math.max(20, high - low)
-
-    for (let i = 0, p = 0; i < total; i++, p += 4) {
-      let s = ((lum[i] - low) * invRange) | 0
-      if (s < 0) s = 0
-      else if (s > 255) s = 255
-      data[p] = s
-      data[p + 1] = s
-      data[p + 2] = s
-    }
-    ctx.putImageData(imgData, 0, 0)
-    return out
-  }
-
-  const lum = new Uint8Array(total)
-  for (let i = 0, p = 0; i < total; i++, p += 4) {
-    lum[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
-  }
-  const integral = buildIntegralImage(lum, w, h)
-  const radius = Math.max(12, Math.round(Math.min(w, h) * 0.035))
-
   if (filter === 'bw') {
-    for (let y = 0; y < h; y++) {
-      const rowOff = y * w
-      for (let x = 0; x < w; x++) {
-        const i = rowOff + x
-        const p = i * 4
-        const localMean = queryWindowMean(integral, w, h, x, y, radius)
-        const v = lum[i]
-        const thresh = localMean * 0.87
+    // Crisp flatbed-scanner Black & White: snow-white paper, deep sharp black text
+    for (let i = 0, p = 0; i < total; i++, p += 4) {
+      const bgLum = Math.max(50, (77 * bg[p] + 150 * bg[p + 1] + 29 * bg[p + 2]) >> 8)
+      const pxLum = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
+      const norm = (pxLum * 255) / bgLum
 
-        let outVal: number
-        if (v < thresh - 10) {
-          outVal = 15
-        } else if (v > thresh + 6) {
-          outVal = 255
-        } else {
-          outVal = (15 + ((v - (thresh - 10)) / 16) * 240) | 0
-        }
-
-        data[p] = outVal
-        data[p + 1] = outVal
-        data[p + 2] = outVal
+      let v: number
+      if (norm >= 216) {
+        v = 255
+      } else if (norm <= 135) {
+        v = 12
+      } else {
+        // Smooth high-contrast curve for anti-aliased crisp glyphs
+        const t = (norm - 135) / 81
+        v = (12 + t * t * 243) | 0
       }
+
+      data[p] = v
+      data[p + 1] = v
+      data[p + 2] = v
     }
+    sharpenText(data, w, h, 0.45)
     ctx.putImageData(imgData, 0, 0)
     return out
   }
 
-  // 'magic': Fast single-pass shadow removal + paper whitening + crisp text contrast
-  const bgRadius = Math.round(radius * 1.4)
-  for (let y = 0; y < h; y++) {
-    const rowOff = y * w
-    for (let x = 0; x < w; x++) {
-      const p = (rowOff + x) * 4
-      const localMean = queryWindowMean(integral, w, h, x, y, bgRadius)
-      const localBg = localMean > 60 ? localMean : 60
-      const gain = 248 / localBg
-
-      let r = (data[p] * gain - 128) * 1.32 + 138
-      let g = (data[p + 1] * gain - 128) * 1.32 + 138
-      let b = (data[p + 2] * gain - 128) * 1.32 + 138
-
-      if (r > 232 && g > 232 && b > 232) {
-        r = 255
-        g = 255
-        b = 255
-      }
-
-      data[p] = r < 0 ? 0 : r > 255 ? 255 : r | 0
-      data[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g | 0
-      data[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b | 0
+  if (filter === 'grayscale') {
+    for (let i = 0, p = 0; i < total; i++, p += 4) {
+      const bgLum = Math.max(50, (77 * bg[p] + 150 * bg[p + 1] + 29 * bg[p + 2]) >> 8)
+      const pxLum = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8
+      let v = ((pxLum * 255) / bgLum - 128) * 1.38 + 142
+      if (v > 236) v = 255
+      else if (v < 0) v = 0
+      const byte = v | 0
+      data[p] = byte
+      data[p + 1] = byte
+      data[p + 2] = byte
     }
+    sharpenText(data, w, h, 0.45)
+    ctx.putImageData(imgData, 0, 0)
+    return out
   }
 
+  // 'magic': CamScanner Clear Scan (Magic Color)
+  // Divides each channel by local-max paper background -> removes shadows & yellow cast,
+  // snaps paper to pure #FFFFFF, deepens black/blue/red ink, then sharpens text!
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    const bgR = bg[p] > 50 ? bg[p] : 50
+    const bgG = bg[p + 1] > 50 ? bg[p + 1] : 50
+    const bgB = bg[p + 2] > 50 ? bg[p + 2] : 50
+
+    // Normalized reflectance (255 = pure paper)
+    let r = (data[p] * 255) / bgR
+    let g = (data[p + 1] * 255) / bgG
+    let b = (data[p + 2] * 255) / bgB
+
+    // Deepen ink & push near-white paper cleanly to #FFFFFF
+    r = (r - 224) * 1.48 + 255
+    g = (g - 224) * 1.48 + 255
+    b = (b - 224) * 1.48 + 255
+
+    // Additional ink richness for dark text
+    if (r < 175 && g < 175 && b < 175) {
+      r *= 0.84
+      g *= 0.84
+      b *= 0.84
+    }
+
+    data[p] = r < 0 ? 0 : r > 255 ? 255 : r | 0
+    data[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g | 0
+    data[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b | 0
+  }
+
+  sharpenText(data, w, h, 0.6)
   ctx.putImageData(imgData, 0, 0)
   return out
 }
@@ -718,11 +916,11 @@ export async function renderProcessedPage(
   quad: Quad,
   filter: FilterType,
   rotation: RotationDegrees,
-  maxOutputDim = 1350
+  maxOutputDim = 1500
 ): Promise<string> {
   const img = await loadImage(originalUrl)
   const warped = warpPerspective(img, quad, maxOutputDim)
   const filtered = applyDocumentFilter(warped, filter)
   const rotated = rotateCanvas(filtered, rotation)
-  return rotated.toDataURL('image/jpeg', 0.88)
+  return rotated.toDataURL('image/jpeg', 0.9)
 }

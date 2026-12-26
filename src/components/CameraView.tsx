@@ -9,23 +9,14 @@ import {
   Zap,
   ZapOff,
 } from 'lucide-react'
-import type { Quad } from '../types'
-import {
-  DEFAULT_INSET_QUAD,
-  detectDocumentQuadLive,
-} from '../utils/imageProcessor'
 
 interface CameraViewProps {
-  onCapture: (dataUrl: string, detectedQuad: Quad) => void
+  onCapture: (dataUrl: string) => void
   onPickFiles: (files: FileList) => void
   onClose: () => void
   pageCount: number
 }
 
-/**
- * Exact visible ROI of an HTMLVideoElement rendered with `object-fit: cover`.
- * Ensures the SVG overlay on screen matches the captured pixels 1:1.
- */
 function getVisibleVideoRoi(
   video: HTMLVideoElement
 ): { sx: number; sy: number; sw: number; sh: number } {
@@ -43,27 +34,6 @@ function getVisibleVideoRoi(
   return { sx, sy, sw, sh }
 }
 
-function lerpQuad(prev: Quad, next: Quad, alpha: number): Quad {
-  return [
-    {
-      x: prev[0].x + (next[0].x - prev[0].x) * alpha,
-      y: prev[0].y + (next[0].y - prev[0].y) * alpha,
-    },
-    {
-      x: prev[1].x + (next[1].x - prev[1].x) * alpha,
-      y: prev[1].y + (next[1].y - prev[1].y) * alpha,
-    },
-    {
-      x: prev[2].x + (next[2].x - prev[2].x) * alpha,
-      y: prev[2].y + (next[2].y - prev[2].y) * alpha,
-    },
-    {
-      x: prev[3].x + (next[3].x - prev[3].x) * alpha,
-      y: prev[3].y + (next[3].y - prev[3].y) * alpha,
-    },
-  ]
-}
-
 export function CameraView({
   onCapture,
   onPickFiles,
@@ -74,17 +44,13 @@ export function CameraView({
   const streamRef = useRef<MediaStream | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const nativeCamInputRef = useRef<HTMLInputElement | null>(null)
-  const liveQuadRef = useRef<Quad>(DEFAULT_INSET_QUAD)
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
-  const [autoDetect, setAutoDetect] = useState(true)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [shutterFlash, setShutterFlash] = useState(false)
-  const [liveQuad, setLiveQuad] = useState<Quad>(DEFAULT_INSET_QUAD)
-  const [docDetected, setDocDetected] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -94,9 +60,6 @@ export function CameraView({
       setCameraError(null)
       setTorchOn(false)
       setTorchSupported(false)
-      setDocDetected(false)
-      liveQuadRef.current = DEFAULT_INSET_QUAD
-      setLiveQuad(DEFAULT_INSET_QUAD)
 
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop())
@@ -163,51 +126,6 @@ export function CameraView({
     }
   }, [facingMode])
 
-  // Real-time auto-crop detection loop while camera is live
-  useEffect(() => {
-    if (!cameraReady) return
-
-    if (!autoDetect) {
-      liveQuadRef.current = DEFAULT_INSET_QUAD
-      setLiveQuad(DEFAULT_INSET_QUAD)
-      setDocDetected(false)
-      return
-    }
-
-    let rafId = 0
-    let lastTick = 0
-    const scratchCanvas = document.createElement('canvas')
-
-    const tick = (now: number) => {
-      if (now - lastTick >= 150) {
-        lastTick = now
-        const video = videoRef.current
-        if (
-          video &&
-          video.readyState >= 2 &&
-          video.videoWidth > 0 &&
-          video.videoHeight > 0
-        ) {
-          const roi = getVisibleVideoRoi(video)
-          const res = detectDocumentQuadLive(video, scratchCanvas, roi)
-          const targetQuad = res.detected ? res.quad : DEFAULT_INSET_QUAD
-          const smoothed = lerpQuad(
-            liveQuadRef.current,
-            targetQuad,
-            res.detected ? 0.35 : 0.25
-          )
-          liveQuadRef.current = smoothed
-          setLiveQuad(smoothed)
-          setDocDetected(res.detected)
-        }
-      }
-      rafId = window.requestAnimationFrame(tick)
-    }
-
-    rafId = window.requestAnimationFrame(tick)
-    return () => window.cancelAnimationFrame(rafId)
-  }, [cameraReady, autoDetect])
-
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0]
     if (!track) return
@@ -229,9 +147,9 @@ export function CameraView({
     setShutterFlash(true)
     setTimeout(() => setShutterFlash(false), 140)
 
-    // Capture exact visible ROI capped to 1400px so it's fast AND matches overlay 1:1
+    // Capture full visible frame (capped at 1600px) so post-capture A4 detector sees all 4 corners cleanly
     const roi = getVisibleVideoRoi(video)
-    const maxDim = 1400
+    const maxDim = 1600
     const downscale = Math.min(1, maxDim / Math.max(roi.sw, roi.sh))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(100, Math.round(roi.sw * downscale))
@@ -250,20 +168,9 @@ export function CameraView({
       canvas.width,
       canvas.height
     )
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
-    const activeQuad = autoDetect ? liveQuadRef.current : DEFAULT_INSET_QUAD
-    const snapshotQuad: Quad = [
-      { ...activeQuad[0] },
-      { ...activeQuad[1] },
-      { ...activeQuad[2] },
-      { ...activeQuad[3] },
-    ]
-    onCapture(dataUrl, snapshotQuad)
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+    onCapture(dataUrl)
   }
-
-  const polygonPoints = liveQuad
-    .map((p) => `${p.x * 100},${p.y * 100}`)
-    .join(' ')
 
   return (
     <div className="camera-screen">
@@ -277,18 +184,12 @@ export function CameraView({
           <X size={22} />
         </button>
 
-        <button
-          type="button"
-          className="tool-chip"
-          onClick={() => setAutoDetect((v) => !v)}
-          title="Chuyển chế độ bắt viền tự động hoặc khung cố định"
-        >
-          <ScanLine size={15} />
+        <div className="camera-badge">
+          <span className="dot" />
           <span>
-            {autoDetect ? 'Tự động bắt viền' : 'Khung cố định'}
-            {pageCount > 0 ? ` • ${pageCount}` : ''}
+            Quét giấy A4{pageCount > 0 ? ` • ${pageCount} trang` : ''}
           </span>
-        </button>
+        </div>
 
         <div className="camera-top-actions">
           {torchSupported && (
@@ -350,60 +251,20 @@ export function CameraView({
             />
             {shutterFlash && <div className="shutter-flash" />}
 
-            {/* Real-time 1:1 Auto-Crop Polygon Overlay */}
-            <svg
-              className="camera-live-crop-svg"
-              viewBox="0 0 100 100"
-              preserveAspectRatio="none"
-              aria-hidden="true"
-            >
-              <defs>
-                <mask id="live-cam-crop-mask">
-                  <rect x="0" y="0" width="100" height="100" fill="white" />
-                  <polygon points={polygonPoints} fill="black" />
-                </mask>
-              </defs>
-              <rect
-                x="0"
-                y="0"
-                width="100"
-                height="100"
-                fill="rgba(2, 6, 23, 0.45)"
-                mask="url(#live-cam-crop-mask)"
-              />
-              <polygon
-                points={polygonPoints}
-                fill={
-                  docDetected
-                    ? 'rgba(16, 185, 129, 0.12)'
-                    : 'rgba(16, 185, 129, 0.04)'
-                }
-                stroke={docDetected ? '#10b981' : '#34d399'}
-                strokeWidth={docDetected ? '0.9' : '0.7'}
-                strokeDasharray={docDetected ? undefined : '2.2 1.4'}
-                vectorEffect="non-scaling-stroke"
-              />
-              {liveQuad.map((pt, idx) => (
-                <circle
-                  key={idx}
-                  cx={pt.x * 100}
-                  cy={pt.y * 100}
-                  r="1.2"
-                  fill="#10b981"
-                  stroke="#ffffff"
-                  strokeWidth="0.4"
-                />
-              ))}
-            </svg>
+            {/* Clean A4 reference guide — actual crop is auto-detected tightly after capture */}
+            <div className="camera-a4-guide" aria-hidden="true">
+              <div className="a4-guide-box">
+                <span className="a4-corner tl" />
+                <span className="a4-corner tr" />
+                <span className="a4-corner bl" />
+                <span className="a4-corner br" />
+              </div>
+            </div>
 
             <div className="camera-status-bar" aria-live="polite">
-              <div className={`live-status-pill ${docDetected ? 'detected' : ''}`}>
+              <div className="live-status-pill">
                 <ScanLine size={15} />
-                <span>
-                  {docDetected
-                    ? 'Đã bắt gọn trang giấy — Bấm chụp ngay'
-                    : 'Đặt tài liệu vừa khung xanh rồi bấm chụp'}
-                </span>
+                <span>Đưa trọn 4 góc tờ giấy A4 vào khung rồi bấm chụp</span>
               </div>
             </div>
           </>
@@ -425,7 +286,7 @@ export function CameraView({
           className="shutter-btn"
           onClick={handleCapture}
           disabled={!cameraReady}
-          aria-label="Chụp và tự động cắt làm nét"
+          aria-label="Chụp và tự động cắt giấy A4"
         >
           <span className="shutter-inner" />
         </button>
