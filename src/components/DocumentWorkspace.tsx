@@ -71,8 +71,16 @@ export function DocumentWorkspace({
               CS
             </div>
             <div className="brand-text">
-              <h1>CSScanner</h1>
-              <span>Quét tài liệu &amp; Xuất PDF</span>
+              <div className="brand-title-row">
+                <h1>CSScanner</h1>
+                <span
+                  className="version-badge"
+                  title={`Cập nhật lúc ${__BUILD_TIME__}`}
+                >
+                  v{__APP_VERSION__}
+                </span>
+              </div>
+              <span>Quét tài liệu &amp; Xuất PDF • {__BUILD_TIME__}</span>
             </div>
           </div>
 

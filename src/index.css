@@ -193,9 +193,28 @@ button {
   box-shadow: 0 4px 12px rgba(16, 185, 129, 0.28);
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .brand-text h1 {
   margin: 0;
   font-size: 1.1rem;
+  line-height: 1.2;
+}
+
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+  border: 1px solid #a7f3d0;
+  font-size: 0.72rem;
+  font-weight: 700;
   line-height: 1.2;
 }
 
