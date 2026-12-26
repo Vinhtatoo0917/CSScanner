@@ -29,6 +29,7 @@ interface CvRuntime {
   matFromArray: (rows: number, cols: number, type: number, arr: number[] | Uint8Array) => any
   split: (src: any, mv: any) => void
   bitwise_or: (src1: any, src2: any, dst: any) => void
+  bitwise_not: (src: any, dst: any) => void
   cvtColor: (src: any, dst: any, code: number) => void
   GaussianBlur: (src: any, dst: any, ksize: any, sigmaX: number) => void
   Canny: (src: any, dst: any, t1: number, t2: number) => void
@@ -405,15 +406,15 @@ function detectQuadViaHoughLines(
 
       const seg: LineSeg = { x1, y1, x2, y2, len }
 
-      // Nearly horizontal (within 22 deg of horizontal)
-      if (angleDeg <= 22 || angleDeg >= 158) {
-        if (my < 0.36) topCands.push(seg)
-        else if (my > 0.64) bottomCands.push(seg)
+      // Nearly horizontal (within 38 deg of horizontal — supports angled shots!)
+      if (angleDeg <= 38 || angleDeg >= 142) {
+        if (my < 0.42) topCands.push(seg)
+        else if (my > 0.58) bottomCands.push(seg)
       }
-      // Nearly vertical (within 22 deg of vertical)
-      else if (angleDeg >= 68 && angleDeg <= 112) {
-        if (mx < 0.38) leftCands.push(seg)
-        else if (mx > 0.62) rightCands.push(seg)
+      // Nearly vertical (within 38 deg of vertical — supports angled shots!)
+      else if (angleDeg >= 52 && angleDeg <= 128) {
+        if (mx < 0.42) leftCands.push(seg)
+        else if (mx > 0.58) rightCands.push(seg)
       }
     }
 
@@ -467,8 +468,8 @@ function detectQuadViaHoughLines(
       const slope = (sw * suv - su * sv) / denom
       const intercept = (sv - slope * su) / sw
 
-      // Reject crazy slopes (> 20 degrees)
-      if (Math.abs(slope) > 0.36) return seed
+      // Reject extreme slopes (> 38 degrees)
+      if (Math.abs(slope) > 0.8) return seed
 
       if (isHorizontal) {
         return { x1: 0, y1: intercept, x2: 1, y2: slope + intercept, len: 1 }
@@ -655,8 +656,11 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
   const chBlur = new cv.Mat()
   const chEdge = new cv.Mat()
   const combinedEdges = cv.Mat.zeros(h, w, cv.CV_8UC1)
+  const closedEdges = new cv.Mat()
+  const invEdges = new cv.Mat()
   const dilatedEdges = new cv.Mat()
   const closeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13))
+  const bridgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9))
   const openKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7))
   const edgeKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5))
 
@@ -678,17 +682,25 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
       }
     }
 
-    cv.dilate(combinedEdges, dilatedEdges, edgeKernel)
+    // Bridge small corner gaps in RGB edges
+    cv.morphologyEx(combinedEdges, closedEdges, cv.MORPH_CLOSE, bridgeKernel)
+    cv.dilate(closedEdges, dilatedEdges, edgeKernel)
 
-    // Pass 1: Closed contour from RGB Canny edges (RETR_LIST finds paper even inside outer frame)
+    // Pass 1 (Rotation-invariant — works for ANY angled/tilted shot!):
+    // Invert edge walls so the paper interior becomes one solid white polygon at any tilt angle.
+    cv.bitwise_not(dilatedEdges, invEdges)
+    const interiorQuad = extractBestPaperQuad(cv, invEdges, w, h, true)
+    if (interiorQuad) return interiorQuad
+
+    // Pass 2: Closed contour directly from RGB Canny edges (also rotation-invariant!)
     const rgbContourQuad = extractBestPaperQuad(cv, dilatedEdges, w, h, true)
     if (rgbContourQuad) return rgbContourQuad
 
-    // Pass 2: HoughLinesP 4-edge line intersection (handles shadow gaps / adjacent white surfaces!)
+    // Pass 3: HoughLinesP 4-edge line intersection (up to ±38° tilt)
     const houghQuad = detectQuadViaHoughLines(cv, combinedEdges, w, h)
     if (houghQuad) return houghQuad
 
-    // Pass 3: Paper-Whiteness Otsu fallback (for clean dark desks)
+    // Pass 4: Paper-Whiteness Otsu fallback (for clean dark/wooden desks at any tilt)
     const imgData = ctx.getImageData(0, 0, w, h).data
     const whiteness = new Uint8Array(w * h)
     for (let i = 0, p = 0; i < whiteness.length; i++, p += 4) {
@@ -718,8 +730,11 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
     chBlur.delete()
     chEdge.delete()
     combinedEdges.delete()
+    closedEdges.delete()
+    invEdges.delete()
     dilatedEdges.delete()
     closeKernel.delete()
+    bridgeKernel.delete()
     openKernel.delete()
     edgeKernel.delete()
     bin.delete()

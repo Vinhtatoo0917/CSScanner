@@ -771,7 +771,103 @@ function estimatePaperBackground(
     }
   }
 
-  sCtx.putImageData(new ImageData(dilated, sw, sh), 0, 0)
+  // 2-pass separable box blur (~Gaussian) on the 1/4-res dilated background
+  // to completely eliminate square-tile artifacts ("ô đen đen") on white paper!
+  const blurRadius = Math.max(8, Math.round(radius * 1.4))
+  let cur = dilated
+  let nxt = new Uint8ClampedArray(src.length)
+
+  for (let pass = 0; pass < 2; pass++) {
+    // Horizontal blur
+    for (let y = 0; y < sh; y++) {
+      const row = y * sw * 4
+      let sr = 0
+      let sg = 0
+      let sb = 0
+      const winStart = 0
+      const winEnd = Math.min(sw - 1, blurRadius)
+      let count = winEnd - winStart + 1
+      for (let k = winStart; k <= winEnd; k++) {
+        const idx = row + k * 4
+        sr += cur[idx]
+        sg += cur[idx + 1]
+        sb += cur[idx + 2]
+      }
+      for (let x = 0; x < sw; x++) {
+        const dst = row + x * 4
+        nxt[dst] = (sr / count) | 0
+        nxt[dst + 1] = (sg / count) | 0
+        nxt[dst + 2] = (sb / count) | 0
+        nxt[dst + 3] = 255
+
+        const addX = x + blurRadius + 1
+        if (addX < sw) {
+          const idx = row + addX * 4
+          sr += cur[idx]
+          sg += cur[idx + 1]
+          sb += cur[idx + 2]
+          count++
+        }
+        const remX = x - blurRadius
+        if (remX >= 0) {
+          const idx = row + remX * 4
+          sr -= cur[idx]
+          sg -= cur[idx + 1]
+          sb -= cur[idx + 2]
+          count--
+        }
+      }
+    }
+
+    // Vertical blur
+    const tmpSwap = cur
+    cur = nxt
+    nxt = tmpSwap
+
+    for (let x = 0; x < sw; x++) {
+      let sr = 0
+      let sg = 0
+      let sb = 0
+      const winEnd = Math.min(sh - 1, blurRadius)
+      let count = winEnd + 1
+      for (let k = 0; k <= winEnd; k++) {
+        const idx = (k * sw + x) * 4
+        sr += cur[idx]
+        sg += cur[idx + 1]
+        sb += cur[idx + 2]
+      }
+      for (let y = 0; y < sh; y++) {
+        const dst = (y * sw + x) * 4
+        nxt[dst] = (sr / count) | 0
+        nxt[dst + 1] = (sg / count) | 0
+        nxt[dst + 2] = (sb / count) | 0
+        nxt[dst + 3] = 255
+
+        const addY = y + blurRadius + 1
+        if (addY < sh) {
+          const idx = (addY * sw + x) * 4
+          sr += cur[idx]
+          sg += cur[idx + 1]
+          sb += cur[idx + 2]
+          count++
+        }
+        const remY = y - blurRadius
+        if (remY >= 0) {
+          const idx = (remY * sw + x) * 4
+          sr -= cur[idx]
+          sg -= cur[idx + 1]
+          sb -= cur[idx + 2]
+          count--
+        }
+      }
+    }
+
+    const tmpSwap2 = cur
+    cur = nxt
+    nxt = tmpSwap2
+  }
+
+  sCtx.putImageData(new ImageData(cur, sw, sh), 0, 0)
 
   // Smooth bilinear upscale back to full resolution via Canvas 2D GPU
   const bgCanvas = document.createElement('canvas')
