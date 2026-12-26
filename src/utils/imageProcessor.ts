@@ -1,4 +1,9 @@
 import type { FilterType, Point, Quad, RotationDegrees } from '../types'
+import {
+  applyBwAdaptiveWithOpenCV,
+  detectA4QuadWithOpenCV,
+  warpPerspectiveWithOpenCV,
+} from './opencvEngine'
 
 export const FULL_QUAD: Quad = [
   { x: 0, y: 0 },
@@ -420,6 +425,13 @@ function detectQuadFromImageData(
 export function detectDocumentQuadWithConfidence(
   img: HTMLImageElement
 ): QuadDetectionResult {
+  // Primary: OpenCV.js WASM (Morphological Close + Canny + findContours + approxPolyDP)
+  const cvQuad = detectA4QuadWithOpenCV(img)
+  if (cvQuad) {
+    return { quad: cvQuad, detected: true }
+  }
+
+  // Fallback: Built-in JS Sobel + Convex Hull detector
   const maxSide = 280
   const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
   const w = Math.max(32, Math.round(img.naturalWidth * scale))
@@ -546,6 +558,12 @@ export function warpPerspective(
     outCtx.imageSmoothingQuality = 'high'
     outCtx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH)
     return outCanvas
+  }
+
+  // Primary: OpenCV WASM warpPerspective (fast C++ homography)
+  const cvWarped = warpPerspectiveWithOpenCV(img, quad, maxOutputDim)
+  if (cvWarped) {
+    return cvWarped
   }
 
   const srcPts: Point[] = quad.map((p) => ({
@@ -813,7 +831,10 @@ export function applyDocumentFilter(
   const total = w * h
 
   if (filter === 'bw') {
-    // Crisp flatbed-scanner Black & White: snow-white paper, deep sharp black text
+    const cvBw = applyBwAdaptiveWithOpenCV(sourceCanvas)
+    if (cvBw) return cvBw
+
+    // Fallback: Crisp flatbed-scanner Black & White: snow-white paper, deep sharp black text
     for (let i = 0, p = 0; i < total; i++, p += 4) {
       const bgLum = Math.max(50, (77 * bg[p] + 150 * bg[p + 1] + 29 * bg[p + 2]) >> 8)
       const pxLum = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import type { PageSizeOption, ScannedPage } from '../types'
+import type { OpenCvStatus } from '../utils/opencvEngine'
 
 interface DocumentWorkspaceProps {
   pages: ScannedPage[]
@@ -21,6 +22,7 @@ interface DocumentWorkspaceProps {
   pageSize: PageSizeOption
   isExporting: boolean
   canNativeShare: boolean
+  openCvStatus: OpenCvStatus
   onChangeDocName: (name: string) => void
   onChangePageSize: (size: PageSizeOption) => void
   onOpenCamera: () => void
@@ -47,6 +49,7 @@ export function DocumentWorkspace({
   pageSize,
   isExporting,
   canNativeShare,
+  openCvStatus,
   onChangeDocName,
   onChangePageSize,
   onOpenCamera,
@@ -78,6 +81,16 @@ export function DocumentWorkspace({
                   title={`Cập nhật lúc ${__BUILD_TIME__}`}
                 >
                   v{__APP_VERSION__}
+                </span>
+                <span
+                  className={`cv-badge ${openCvStatus}`}
+                  title="Bộ máy nhận diện viền giấy A4 OpenCV.js"
+                >
+                  {openCvStatus === 'ready'
+                    ? 'OpenCV'
+                    : openCvStatus === 'loading'
+                      ? 'Đang tải OpenCV...'
+                      : 'Chế độ nhẹ'}
                 </span>
               </div>
               <span>Quét tài liệu &amp; Xuất PDF • {__BUILD_TIME__}</span>

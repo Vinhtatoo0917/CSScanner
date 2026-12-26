@@ -218,6 +218,31 @@ button {
   line-height: 1.2;
 }
 
+.cv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.2;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+
+.cv-badge.ready {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+
+.cv-badge.loading {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
 .brand-text span {
   font-size: 0.78rem;
   color: var(--text-muted);

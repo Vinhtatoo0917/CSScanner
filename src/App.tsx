@@ -16,6 +16,11 @@ import {
   renderProcessedPage,
 } from './utils/imageProcessor'
 import {
+  initOpenCv,
+  subscribeOpenCvStatus,
+  type OpenCvStatus,
+} from './utils/opencvEngine'
+import {
   canShareFiles,
   downloadPdfBlob,
   formatBytes,
@@ -52,6 +57,13 @@ export default function App() {
   const [isImporting, setIsImporting] = useState(false)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [canNativeShare] = useState<boolean>(() => canShareFiles())
+  const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('idle')
+
+  useEffect(() => {
+    const unsub = subscribeOpenCvStatus(setOpenCvStatus)
+    void initOpenCv()
+    return unsub
+  }, [])
 
   const showToast = (message: string, tone: ToastState['tone'] = 'info') => {
     setToast({ message, tone })
@@ -323,6 +335,7 @@ export default function App() {
           pageSize={pageSize}
           isExporting={isExporting}
           canNativeShare={canNativeShare}
+          openCvStatus={openCvStatus}
           onChangeDocName={setDocName}
           onChangePageSize={setPageSize}
           onOpenCamera={() => setView({ mode: 'camera' })}
