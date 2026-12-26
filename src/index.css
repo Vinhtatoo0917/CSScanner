@@ -1060,10 +1060,17 @@ button {
 
 .lightbox-content img {
   max-width: 92vw;
-  max-height: 88dvh;
+  max-height: 80dvh;
   object-fit: contain;
   border-radius: 10px;
   background: #ffffff;
+  display: block;
+}
+
+.lightbox-actions {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
 }
 
 .lightbox-close {

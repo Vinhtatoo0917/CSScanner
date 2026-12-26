@@ -477,14 +477,22 @@ function detectQuadViaHoughLines(
       return { x1: intercept, y1: 0, x2: slope + intercept, y2: 1, len: 1 }
     }
 
-    const topLine = fitEdge(topCands, true, (s) => s.len * (1.25 - (s.y1 + s.y2) / 2))
-    const bottomLine =
-      fitEdge(bottomCands, true, (s) => s.len * (0.25 + (s.y1 + s.y2) / 2)) ??
-      (topLine && leftCands.length > 0 && rightCands.length > 0
-        ? { x1: 0, y1: 0.99, x2: 1, y2: 0.99, len: 1 }
-        : null)
+    const rawTop = fitEdge(topCands, true, (s) => s.len * (1.25 - (s.y1 + s.y2) / 2))
+    const rawBottom = fitEdge(bottomCands, true, (s) => s.len * (0.25 + (s.y1 + s.y2) / 2))
     const leftLine = fitEdge(leftCands, false, (s) => s.len * (1.25 - (s.x1 + s.x2) / 2))
     const rightLine = fitEdge(rightCands, false, (s) => s.len * (0.25 + (s.x1 + s.x2) / 2))
+
+    // If top or bottom edge is clipped at the camera border, allow border fallback when the other 3 sides are strong
+    const topLine =
+      rawTop ??
+      (rawBottom && leftLine && rightLine
+        ? { x1: 0, y1: 0.01, x2: 1, y2: 0.01, len: 1 }
+        : null)
+    const bottomLine =
+      rawBottom ??
+      (topLine && leftLine && rightLine
+        ? { x1: 0, y1: 0.99, x2: 1, y2: 0.99, len: 1 }
+        : null)
 
     if (!topLine || !bottomLine || !leftLine || !rightLine) {
       return null
@@ -675,7 +683,7 @@ export function detectA4QuadWithOpenCV(img: HTMLImageElement): Quad | null {
       try {
         cv.morphologyEx(ch, chClosed, cv.MORPH_CLOSE, closeKernel)
         cv.GaussianBlur(chClosed, chBlur, new cv.Size(5, 5), 0)
-        cv.Canny(chBlur, chEdge, 28, 88)
+        cv.Canny(chBlur, chEdge, 22, 72)
         cv.bitwise_or(combinedEdges, chEdge, combinedEdges)
       } finally {
         ch.delete()

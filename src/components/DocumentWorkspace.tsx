@@ -356,6 +356,20 @@ export function DocumentWorkspace({
               <X size={20} />
             </button>
             <img src={lightboxPage.processedUrl} alt="Xem trước trang tài liệu" />
+            <div className="lightbox-actions">
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => {
+                  const target = lightboxPage
+                  setLightboxPage(null)
+                  onEditPage(target)
+                }}
+              >
+                <SlidersHorizontal size={16} />
+                Chỉnh lại 4 góc &amp; bộ lọc
+              </button>
+            </div>
           </div>
         </div>
       )}
