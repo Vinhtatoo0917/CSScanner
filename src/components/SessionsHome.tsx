@@ -104,9 +104,9 @@ export function SessionsHome({
                   title="AI nhận diện 4 góc giấy A4"
                 >
                   {aiStatus === 'ready'
-                    ? aiModel === 'fastvit'
-                      ? 'AI FastViT'
-                      : 'AI LCNet'
+                    ? aiModel === 'gpu'
+                      ? 'AI GPU'
+                      : 'AI WASM'
                     : aiStatus === 'loading'
                       ? 'Tải AI...'
                       : openCvStatus === 'ready'

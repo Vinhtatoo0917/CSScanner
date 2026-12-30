@@ -88,7 +88,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [canNativeShare] = useState<boolean>(() => canShareFiles())
   const [aiStatus, setAiStatus] = useState<AiStatus>('idle')
-  const [aiModel, setAiModel] = useState<AiModelName>('lcnet')
+  const [aiModel, setAiModel] = useState<AiModelName>('wasm')
   const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('idle')
   const [showInstallModal, setShowInstallModal] = useState(false)
   const [isStandalone, setIsStandalone] = useState<boolean>(() => isRunningStandalone())

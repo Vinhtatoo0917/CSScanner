@@ -11,7 +11,7 @@ import {
   ZapOff,
 } from 'lucide-react'
 import type { Quad } from '../types'
-import { detectA4QuadWithAI, isAiReady } from '../utils/aiDetector'
+import { detectA4QuadFromVideoRoi, isAiReady } from '../utils/aiDetector'
 
 interface CameraViewProps {
   onCapture: (dataUrl: string, lockedQuad?: Quad | null) => void
@@ -59,12 +59,12 @@ function isValidQuadGeometry(q: Quad): boolean {
         q[3].x * q[0].y -
         q[0].x * q[3].y
     )
-  if (area < 0.12) return false
+  if (area < 0.08) return false
   const topW = Math.hypot(q[1].x - q[0].x, q[1].y - q[0].y)
   const botW = Math.hypot(q[2].x - q[3].x, q[2].y - q[3].y)
   const leftH = Math.hypot(q[3].x - q[0].x, q[3].y - q[0].y)
   const rightH = Math.hypot(q[2].x - q[1].x, q[2].y - q[1].y)
-  return topW > 0.2 && botW > 0.2 && leftH > 0.2 && rightH > 0.2
+  return topW > 0.16 && botW > 0.16 && leftH > 0.16 && rightH > 0.16
 }
 
 function cloneQuad(q: Quad): Quad {
@@ -77,7 +77,7 @@ function cloneQuad(q: Quad): Quad {
 }
 
 const STEADY_FRAMES_NEEDED = 2
-const MAX_MISSED_FRAMES = 3
+const MAX_MISSED_FRAMES = 5
 
 export function CameraView({
   onCapture,
@@ -290,12 +290,11 @@ export function CameraView({
     return () => window.cancelAnimationFrame(rafId)
   }, [cameraReady])
 
-  // Fast AI inference loop with anti-flicker grace window
+  // Fast zero-allocation AI inference loop with anti-flicker grace window
   useEffect(() => {
     if (!cameraReady) return
 
     let stopped = false
-    const probeCanvas = document.createElement('canvas')
 
     const runLoop = async () => {
       if (stopped || capturedLockRef.current) return
@@ -310,64 +309,48 @@ export function CameraView({
         isAiReady()
       ) {
         const roi = getVisibleVideoRoi(video)
-        const maxSide = 224
-        const scale = Math.min(1, maxSide / Math.max(roi.sw, roi.sh))
-        const pw = Math.max(64, Math.round(roi.sw * scale))
-        const ph = Math.max(64, Math.round(roi.sh * scale))
-        if (probeCanvas.width !== pw) probeCanvas.width = pw
-        if (probeCanvas.height !== ph) probeCanvas.height = ph
+        const res = await detectA4QuadFromVideoRoi(video, roi)
 
-        const pCtx = probeCanvas.getContext('2d')
-        if (pCtx) {
-          pCtx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, pw, ph)
-          const res = await detectA4QuadWithAI(probeCanvas, {
-            trimInset: 0,
-            minConfidence: 0.28,
-            skipIfBusy: true,
-          })
+        if (stopped || capturedLockRef.current) return
 
-          if (stopped || capturedLockRef.current) return
+        if (res && isValidQuadGeometry(res.quad)) {
+          missedRef.current = 0
+          const prevAi = lastAiQuadRef.current
+          const delta = prevAi ? maxCornerDelta(prevAi, res.quad) : 1
+          lastAiQuadRef.current = res.quad
+          targetQuadRef.current = res.quad
+          setHasLiveQuad(true)
 
-          if (res && isValidQuadGeometry(res.quad)) {
-            missedRef.current = 0
-            const prevAi = lastAiQuadRef.current
-            const delta = prevAi ? maxCornerDelta(prevAi, res.quad) : 1
-            lastAiQuadRef.current = res.quad
-            targetQuadRef.current = res.quad
-            setHasLiveQuad(true)
-
-            if (autoCapture && delta < 0.032 && res.confidence >= 0.34) {
-              steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
-              setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
-              if (steadyRef.current >= STEADY_FRAMES_NEEDED) {
-                handleCapture()
-                return
-              }
-            } else {
-              steadyRef.current = 0
-              setSteadyProgress(0)
+          if (autoCapture && delta < 0.036 && res.confidence >= 0.18) {
+            steadyRef.current = Math.min(STEADY_FRAMES_NEEDED, steadyRef.current + 1)
+            setSteadyProgress(steadyRef.current / STEADY_FRAMES_NEEDED)
+            if (steadyRef.current >= STEADY_FRAMES_NEEDED) {
+              handleCapture()
+              return
             }
           } else {
-            // Grace window: don't blink out on a single motion-blurred frame
-            missedRef.current++
             steadyRef.current = 0
             setSteadyProgress(0)
-            if (missedRef.current >= MAX_MISSED_FRAMES) {
-              targetQuadRef.current = null
-              displayQuadRef.current = null
-              lastAiQuadRef.current = null
-              setHasLiveQuad(false)
-            }
+          }
+        } else {
+          missedRef.current++
+          steadyRef.current = 0
+          setSteadyProgress(0)
+          if (missedRef.current >= MAX_MISSED_FRAMES) {
+            targetQuadRef.current = null
+            displayQuadRef.current = null
+            lastAiQuadRef.current = null
+            setHasLiveQuad(false)
           }
         }
       }
 
       if (!stopped && !capturedLockRef.current) {
-        timerId = window.setTimeout(runLoop, 30)
+        timerId = window.setTimeout(runLoop, 16)
       }
     }
 
-    let timerId = window.setTimeout(runLoop, 50)
+    let timerId = window.setTimeout(runLoop, 30)
     return () => {
       stopped = true
       window.clearTimeout(timerId)
